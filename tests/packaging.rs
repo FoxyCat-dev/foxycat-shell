@@ -1,4 +1,5 @@
-//! Packaging and dependency contract tests (`SPEC-SHELL-001` NFR-SHELL-001).
+//! Packaging and dependency contract tests (`SPEC-SHELL-001` FR-SHELL-012,
+//! NFR-SHELL-001).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -54,9 +55,16 @@ fn dependency_audit_and_install_target() {
     }
     assert_eq!(pinned, 4);
 
+    let pam_file = fs::read_to_string(repo_path("packaging/foxycat-lock.pam")).unwrap();
+    assert!(pam_file.contains("auth"));
+    assert!(pam_file.contains("account"));
+    assert!(pam_file.contains("system-auth"));
+
     let makefile = fs::read_to_string(repo_path("Makefile")).unwrap();
     assert!(makefile.contains("target/release/foxycat-shell"));
     assert!(makefile.contains("$(BINDIR)/foxycat-shell"));
+    assert!(makefile.contains("packaging/foxycat-lock.pam"));
+    assert!(makefile.contains("$(PAM_DIR)/foxycat-lock"));
     let has_make = Command::new("make")
         .arg("--version")
         .stdout(Stdio::null())
@@ -65,6 +73,22 @@ fn dependency_audit_and_install_target() {
         .is_ok();
     if has_make {
         let temp = tempfile::tempdir().unwrap();
+        let files_output = Command::new("make")
+            .arg("install-files")
+            .arg(format!("DESTDIR={}", temp.path().display()))
+            .arg("PREFIX=/usr")
+            .current_dir(MANIFEST_DIR)
+            .output()
+            .unwrap();
+        assert!(
+            files_output.status.success(),
+            "make install-files failed: {}",
+            String::from_utf8_lossy(&files_output.stderr)
+        );
+        let installed_pam = temp.path().join("etc/pam.d/foxycat-lock");
+        assert!(installed_pam.is_file());
+        assert_eq!(fs::read_to_string(&installed_pam).unwrap(), pam_file);
+
         let dry_run = Command::new("make")
             .arg("-n")
             .arg("install-binary")

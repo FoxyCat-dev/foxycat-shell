@@ -1,0 +1,5 @@
+#%PAM-1.0
+# FoxyCat lock-screen authentication service (installed as /etc/pam.d/foxycat-lock).
+# Distro packages may adjust the include target to match their PAM stack.
+auth       include    system-auth
+account    include    system-auth

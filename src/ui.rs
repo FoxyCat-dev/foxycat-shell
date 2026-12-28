@@ -31,7 +31,7 @@ use foxycat_ui::outputs::logical_position;
 use foxycat_ui::shell::{
     Anchor, ExWlSettings, ExWlShellCustomAction, ExWlShellCustomActionWithId,
     KeyboardInteractivity, Layer, LayerShellSettings, LayerSize, Margin, NewLayerShellSettings,
-    OutputOption, ShellEvent, ShellReceiver, StartMode, channel, daemon,
+    OutputOption, ShellEvent, ShellReceiver, ShellType, StartMode, channel, daemon,
 };
 use foxycat_ui::theme::Theme as FoxyTheme;
 use foxycat_ui::{icons, style, surfaces};
@@ -46,6 +46,10 @@ use crate::launcher::{
 use crate::locale::{DateSnapshot, Locale, ShellStrings, now_datetime};
 use crate::logind::{SessionAction, SessionActionResult, spawn_action as spawn_session_action};
 use crate::notifications::{NotificationHub, NotificationView, spawn_notification_service};
+use crate::pam::{
+    PamOutcome, PamPrompt, PamPromptEvent, PamReply, PamResultEvent, backoff_seconds, current_user,
+    spawn_pam_auth,
+};
 use crate::wm_ipc::{ShellState, WmIpcCommand, WmIpcEvent, spawn_wm_client_from_env};
 
 const MAX_TITLE_CHARS: usize = 48;
@@ -82,6 +86,59 @@ impl OutputSnapshot {
             id: info.id,
             name: info.name.clone(),
             logical_position: logical_position(info).unwrap_or((0, 0)),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SecretText(String);
+
+impl std::fmt::Debug for SecretText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretText(***)")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockPhase {
+    Unlocked,
+    Requesting,
+    Locked,
+    Unlocking,
+}
+
+struct LockState {
+    phase: LockPhase,
+    windows: BTreeMap<window::Id, Option<u32>>,
+    username: String,
+    display_name: String,
+    prompt: Option<PamPrompt>,
+    input: String,
+    error: Option<String>,
+    pending_auth: bool,
+    failure_count: u32,
+    backoff_remaining: u64,
+    backoff_generation: u64,
+    attempt_generation: u64,
+    reply_tx: Option<std::sync::mpsc::Sender<PamReply>>,
+}
+
+impl LockState {
+    fn unlocked() -> Self {
+        Self {
+            phase: LockPhase::Unlocked,
+            windows: BTreeMap::new(),
+            username: String::new(),
+            display_name: String::new(),
+            prompt: None,
+            input: String::new(),
+            error: None,
+            pending_auth: false,
+            failure_count: 0,
+            backoff_remaining: 0,
+            backoff_generation: 0,
+            attempt_generation: 0,
+            reply_tx: None,
         }
     }
 }
@@ -143,6 +200,22 @@ enum Message {
     SessionMenuLock,
     SessionMenuSettings,
     SessionActionResult(SessionActionResult),
+    SessionLockSurface(window::Id),
+    LockAction,
+    UnlockAction,
+    PamPrompt {
+        generation: u64,
+        prompt: PamPrompt,
+    },
+    PamResult {
+        generation: u64,
+        outcome: PamOutcome,
+    },
+    LockInputChanged(SecretText),
+    LockSubmit,
+    LockTick {
+        generation: u64,
+    },
 }
 
 impl TryInto<ExWlShellCustomActionWithId> for Message {
@@ -153,6 +226,14 @@ impl TryInto<ExWlShellCustomActionWithId> for Message {
             Self::NewLayerShell { settings, id } => Ok(ExWlShellCustomActionWithId::new(
                 None,
                 ExWlShellCustomAction::NewLayerShell { settings, id },
+            )),
+            Self::LockAction => Ok(ExWlShellCustomActionWithId::new(
+                None,
+                ExWlShellCustomAction::Lock,
+            )),
+            Self::UnlockAction => Ok(ExWlShellCustomActionWithId::new(
+                None,
+                ExWlShellCustomAction::UnLock,
             )),
             other => Err(other),
         }
@@ -205,6 +286,42 @@ fn session_action_stream(slot: &ChannelSlot<SessionActionResult>) -> BoxStream<'
         let mut receiver = receiver?;
         let value = receiver.next().await?;
         Some((Message::SessionActionResult(value), Some(receiver)))
+    })
+    .boxed()
+}
+
+fn pam_prompt_stream(slot: &ChannelSlot<PamPromptEvent>) -> BoxStream<'static, Message> {
+    let receiver = slot.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+    futures::stream::unfold(receiver, |receiver| async move {
+        let mut receiver = receiver?;
+        let (generation, prompt) = receiver.next().await?;
+        Some((Message::PamPrompt { generation, prompt }, Some(receiver)))
+    })
+    .boxed()
+}
+
+fn pam_result_stream(slot: &ChannelSlot<PamResultEvent>) -> BoxStream<'static, Message> {
+    let receiver = slot.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+    futures::stream::unfold(receiver, |receiver| async move {
+        let mut receiver = receiver?;
+        let (generation, outcome) = receiver.next().await?;
+        Some((
+            Message::PamResult {
+                generation,
+                outcome,
+            },
+            Some(receiver),
+        ))
+    })
+    .boxed()
+}
+
+fn lock_tick_stream(slot: &ChannelSlot<u64>) -> BoxStream<'static, Message> {
+    let receiver = slot.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+    futures::stream::unfold(receiver, |receiver| async move {
+        let mut receiver = receiver?;
+        let generation = receiver.next().await?;
+        Some((Message::LockTick { generation }, Some(receiver)))
     })
     .boxed()
 }
@@ -521,6 +638,14 @@ struct ShellApp {
     notification_slot: ChannelSlot<Vec<NotificationView>>,
     session_action_tx: UnboundedSender<SessionActionResult>,
     session_action_slot: ChannelSlot<SessionActionResult>,
+    pam_prompt_tx: UnboundedSender<PamPromptEvent>,
+    pam_result_tx: UnboundedSender<PamResultEvent>,
+    lock_tick_tx: UnboundedSender<u64>,
+    pam_prompt_slot: ChannelSlot<PamPromptEvent>,
+    pam_result_slot: ChannelSlot<PamResultEvent>,
+    lock_tick_slot: ChannelSlot<u64>,
+    lock: LockState,
+    lock_input_id: iced::widget::Id,
     env_session_id: Option<String>,
     background: image_widget::Handle,
     panel_height: u32,
@@ -545,6 +670,9 @@ impl ShellApp {
             Subscription::run_with(self.control_slot.clone(), control_stream),
             Subscription::run_with(self.notification_slot.clone(), notification_stream),
             Subscription::run_with(self.session_action_slot.clone(), session_action_stream),
+            Subscription::run_with(self.pam_prompt_slot.clone(), pam_prompt_stream),
+            Subscription::run_with(self.pam_result_slot.clone(), pam_result_stream),
+            Subscription::run_with(self.lock_tick_slot.clone(), lock_tick_stream),
         ])
     }
 
@@ -553,6 +681,7 @@ impl ShellApp {
             Message::NewLayerShell { .. } => Task::none(),
             Message::Shell(event) => self.handle_shell_event(event),
             Message::WindowClosed(window) => {
+                self.lock.windows.remove(&window);
                 if let Some(role) = self.windows.remove(&window) {
                     match role {
                         WindowRole::Launcher { .. } if self.launcher_window == Some(window) => {
@@ -601,10 +730,7 @@ impl ShellApp {
             }
             Message::Control(command) => match command {
                 ControlCommand::ToggleLauncher => self.toggle_launcher(),
-                ControlCommand::Lock => {
-                    info!("lock requested; lock screen UI lands in a later milestone");
-                    Task::none()
-                }
+                ControlCommand::Lock => self.request_lock(),
             },
             Message::ToggleLauncher => self.toggle_launcher(),
             Message::KeyPressed { window, key } => {
@@ -689,12 +815,7 @@ impl ShellApp {
                 self.session_menu.error = None;
                 Task::none()
             }
-            Message::SessionMenuLock => {
-                self.session_menu.notice = Some(self.strings.lock_pending.to_owned());
-                self.session_menu.error = None;
-                info!("lock requested from session menu; lock UI arrives in a later milestone");
-                Task::none()
-            }
+            Message::SessionMenuLock => self.request_lock(),
             Message::SessionMenuSettings => {
                 self.session_menu.notice = Some(self.strings.settings_pending.to_owned());
                 self.session_menu.error = None;
@@ -704,6 +825,10 @@ impl ShellApp {
                 Task::none()
             }
             Message::SessionActionResult(result) => {
+                if self.lock.phase != LockPhase::Unlocked {
+                    self.session_menu.pending = None;
+                    return Task::none();
+                }
                 self.session_menu.pending = None;
                 self.session_menu.confirmation = None;
                 match result.result {
@@ -726,7 +851,188 @@ impl ShellApp {
                     }
                 }
             }
+            Message::SessionLockSurface(window) => {
+                if self.lock.phase != LockPhase::Unlocked {
+                    self.lock.windows.entry(window).or_insert(None);
+                }
+                Task::none()
+            }
+            Message::LockAction | Message::UnlockAction => Task::none(),
+            Message::PamPrompt { generation, prompt } => {
+                if self.lock.phase != LockPhase::Locked
+                    || generation != self.lock.attempt_generation
+                    || self.lock.backoff_remaining > 0
+                {
+                    return Task::none();
+                }
+                let needs_focus = prompt.requires_input();
+                self.lock.prompt = Some(prompt);
+                self.lock.pending_auth = false;
+                self.lock.input.clear();
+                self.lock.error = None;
+                if needs_focus {
+                    operation::focus(self.lock_input_id.clone())
+                } else {
+                    Task::none()
+                }
+            }
+            Message::PamResult {
+                generation,
+                outcome,
+            } => self.handle_pam_outcome(generation, outcome),
+            Message::LockInputChanged(value) => {
+                if self.lock.phase == LockPhase::Locked
+                    && self.lock.backoff_remaining == 0
+                    && self
+                        .lock
+                        .prompt
+                        .as_ref()
+                        .is_some_and(PamPrompt::requires_input)
+                    && value.0.len() <= 4096
+                    && !value.0.chars().any(char::is_control)
+                {
+                    self.lock.input = value.0;
+                }
+                Task::none()
+            }
+            Message::LockSubmit => self.submit_lock(),
+            Message::LockTick { generation } => {
+                if self.lock.phase == LockPhase::Locked
+                    && generation == self.lock.backoff_generation
+                    && self.lock.backoff_remaining > 0
+                {
+                    self.lock.backoff_remaining -= 1;
+                    if self.lock.backoff_remaining == 0 {
+                        return self.start_pam_attempt();
+                    }
+                }
+                Task::none()
+            }
         }
+    }
+
+    fn request_lock(&mut self) -> Task<Message> {
+        if self.lock.phase != LockPhase::Unlocked || self.session_menu.pending.is_some() {
+            return Task::none();
+        }
+        let (username, display_name) = current_user();
+        self.lock = LockState {
+            phase: LockPhase::Requesting,
+            username,
+            display_name,
+            ..LockState::unlocked()
+        };
+        let mut tasks = Vec::new();
+        tasks.push(self.close_launcher());
+        tasks.push(self.close_session_menu());
+        for (_, window) in self.notification_windows.drain(..) {
+            self.windows.remove(&window);
+            tasks.push(iced::window::close(window));
+        }
+        tasks.push(Task::done(Message::LockAction));
+        Task::batch(tasks)
+    }
+
+    fn start_pam_attempt(&mut self) -> Task<Message> {
+        if self.lock.phase != LockPhase::Locked {
+            return Task::none();
+        }
+        self.lock.attempt_generation = self.lock.attempt_generation.wrapping_add(1).max(1);
+        let generation = self.lock.attempt_generation;
+        self.lock.pending_auth = false;
+        self.lock.prompt = None;
+        self.lock.input.clear();
+        self.lock.error = None;
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        self.lock.reply_tx = Some(reply_tx);
+        if let Err(error) = spawn_pam_auth(
+            generation,
+            self.lock.username.clone(),
+            self.pam_prompt_tx.clone(),
+            reply_rx,
+            self.pam_result_tx.clone(),
+        ) {
+            self.lock.error = Some(format!("{}: {error}", self.strings.lock_failed));
+            self.lock.reply_tx = None;
+        }
+        Task::none()
+    }
+
+    fn submit_lock(&mut self) -> Task<Message> {
+        if self.lock.phase != LockPhase::Locked
+            || self.lock.backoff_remaining > 0
+            || self.lock.pending_auth
+        {
+            return Task::none();
+        }
+        let Some(prompt) = self.lock.prompt.as_ref() else {
+            return Task::none();
+        };
+        let reply = if prompt.requires_input() {
+            PamReply::Input(std::mem::take(&mut self.lock.input))
+        } else {
+            PamReply::Continue
+        };
+        let sent = self
+            .lock
+            .reply_tx
+            .as_ref()
+            .is_some_and(|sender| sender.send(reply).is_ok());
+        if sent {
+            self.lock.pending_auth = true;
+            self.lock.prompt = None;
+        } else {
+            self.lock.error = Some(self.strings.lock_failed.to_owned());
+        }
+        Task::none()
+    }
+
+    fn handle_pam_outcome(&mut self, generation: u64, outcome: PamOutcome) -> Task<Message> {
+        if self.lock.phase != LockPhase::Locked || generation != self.lock.attempt_generation {
+            return Task::none();
+        }
+        self.lock.pending_auth = false;
+        self.lock.reply_tx = None;
+        self.lock.prompt = None;
+        self.lock.input.clear();
+        match outcome {
+            PamOutcome::Success => {
+                self.lock.failure_count = 0;
+                self.lock.backoff_remaining = 0;
+                self.lock.error = None;
+                self.lock.phase = LockPhase::Unlocking;
+                Task::done(Message::UnlockAction)
+            }
+            PamOutcome::Failed(message) | PamOutcome::Error(message) => {
+                warn!("lock authentication failed");
+                self.lock.error = Some(if message.trim().is_empty() {
+                    self.strings.lock_failed.to_owned()
+                } else {
+                    format!("{}: {message}", self.strings.lock_failed)
+                });
+                self.lock.failure_count = self.lock.failure_count.saturating_add(1);
+                let delay = backoff_seconds(self.lock.failure_count);
+                self.lock.backoff_remaining = delay;
+                self.lock.backoff_generation = self.lock.backoff_generation.wrapping_add(1);
+                let tick_generation = self.lock.backoff_generation;
+                let tick_sender = self.lock_tick_tx.clone();
+                let _ = std::thread::Builder::new()
+                    .name("foxycat-shell-lock-backoff".to_owned())
+                    .spawn(move || {
+                        for _ in 0..delay {
+                            std::thread::sleep(Duration::from_secs(1));
+                            if tick_sender.unbounded_send(tick_generation).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                Task::none()
+            }
+        }
+    }
+
+    fn reset_lock(&mut self) {
+        self.lock = LockState::unlocked();
     }
 
     fn start_session_action(&mut self, action: SessionAction) -> Task<Message> {
@@ -782,11 +1088,53 @@ impl ShellApp {
                 self.reconcile_windows()
             }
             ShellEvent::NewShell(info) => {
+                if info.shell == ShellType::SessionLock && self.lock.phase != LockPhase::Unlocked {
+                    self.lock.windows.entry(info.window).or_insert(None);
+                }
                 if self.launcher.open && self.launcher_window == Some(info.window) {
                     operation::focus(self.launcher_input_id.clone())
                 } else {
                     Task::none()
                 }
+            }
+            ShellEvent::Closed(window) => {
+                self.lock.windows.remove(&window);
+                Task::none()
+            }
+            ShellEvent::WindowOutputChanged { window, output } => {
+                if self.lock.windows.contains_key(&window)
+                    && let Some(output) = output
+                {
+                    let snapshot = OutputSnapshot::from_info(&output);
+                    let id = snapshot.id;
+                    self.outputs.insert(id, snapshot);
+                    self.lock.windows.insert(window, Some(id));
+                }
+                Task::none()
+            }
+            ShellEvent::Locked => {
+                if self.lock.phase == LockPhase::Requesting {
+                    self.lock.phase = LockPhase::Locked;
+                    info!("session lock engaged");
+                    return self.start_pam_attempt();
+                }
+                Task::none()
+            }
+            ShellEvent::LockDenied => {
+                if self.lock.phase != LockPhase::Unlocked {
+                    warn!("compositor denied session lock request");
+                    self.reset_lock();
+                    return self.reconcile_windows();
+                }
+                Task::none()
+            }
+            ShellEvent::LockedFinished => {
+                if self.lock.phase != LockPhase::Unlocked {
+                    info!("session lock finished");
+                    self.reset_lock();
+                    return self.reconcile_windows();
+                }
+                Task::none()
             }
             _ => Task::none(),
         }
@@ -893,6 +1241,7 @@ impl ShellApp {
     }
 
     fn reconcile_windows(&mut self) -> Task<Message> {
+        let unlocked = self.lock.phase == LockPhase::Unlocked;
         let desired_primary = self.primary_output_id();
         let mut tasks = Vec::new();
         let mut remove = Vec::new();
@@ -902,20 +1251,21 @@ impl ShellApp {
                     self.outputs.contains_key(&output_id)
                 }
                 WindowRole::Launcher { output_id } => {
-                    self.launcher.open && desired_primary == Some(output_id)
+                    unlocked && self.launcher.open && desired_primary == Some(output_id)
                 }
                 WindowRole::Notifications {
                     output_id,
                     notification_id,
                 } => {
-                    desired_primary == Some(output_id)
+                    unlocked
+                        && desired_primary == Some(output_id)
                         && self
                             .notifications
                             .iter()
                             .any(|notification| notification.id == notification_id)
                 }
                 WindowRole::SessionMenu { output_id } => {
-                    self.session_menu.open && desired_primary == Some(output_id)
+                    unlocked && self.session_menu.open && desired_primary == Some(output_id)
                 }
             };
             if !valid {
@@ -961,38 +1311,41 @@ impl ShellApp {
         }
 
         let output_ids: Vec<u32> = self.outputs.keys().copied().collect();
-        for output_id in output_ids {
-            let has_background = self.windows.values().any(
+        if unlocked {
+            for output_id in output_ids {
+                let has_background = self.windows.values().any(
                 |role| matches!(role, WindowRole::Background { output_id: id } if *id == output_id),
             );
-            if !has_background {
-                let id = window::Id::unique();
-                let settings = surfaces::background_layer(OutputOption::GlobalName(output_id));
-                self.windows
-                    .insert(id, WindowRole::Background { output_id });
-                tasks.push(Task::done(Message::NewLayerShell { settings, id }));
-            }
-            let has_panel = self.windows.values().any(
-                |role| matches!(role, WindowRole::Panel { output_id: id } if *id == output_id),
-            );
-            if !has_panel {
-                let id = window::Id::unique();
-                let edge = if self.config.panel.is_bottom() {
-                    surfaces::VerticalEdge::Bottom
-                } else {
-                    surfaces::VerticalEdge::Top
-                };
-                let settings = surfaces::panel_layer(
-                    edge,
-                    self.panel_height,
-                    OutputOption::GlobalName(output_id),
+                if !has_background {
+                    let id = window::Id::unique();
+                    let settings = surfaces::background_layer(OutputOption::GlobalName(output_id));
+                    self.windows
+                        .insert(id, WindowRole::Background { output_id });
+                    tasks.push(Task::done(Message::NewLayerShell { settings, id }));
+                }
+                let has_panel = self.windows.values().any(
+                    |role| matches!(role, WindowRole::Panel { output_id: id } if *id == output_id),
                 );
-                self.windows.insert(id, WindowRole::Panel { output_id });
-                tasks.push(Task::done(Message::NewLayerShell { settings, id }));
+                if !has_panel {
+                    let id = window::Id::unique();
+                    let edge = if self.config.panel.is_bottom() {
+                        surfaces::VerticalEdge::Bottom
+                    } else {
+                        surfaces::VerticalEdge::Top
+                    };
+                    let settings = surfaces::panel_layer(
+                        edge,
+                        self.panel_height,
+                        OutputOption::GlobalName(output_id),
+                    );
+                    self.windows.insert(id, WindowRole::Panel { output_id });
+                    tasks.push(Task::done(Message::NewLayerShell { settings, id }));
+                }
             }
         }
 
-        if self.launcher.open
+        if unlocked
+            && self.launcher.open
             && let Some(primary) = desired_primary
             && self.launcher_window.is_none()
         {
@@ -1007,7 +1360,7 @@ impl ShellApp {
                 .insert(id, WindowRole::Launcher { output_id: primary });
             tasks.push(Task::done(Message::NewLayerShell { settings, id }));
         }
-        if let Some(primary) = desired_primary {
+        if unlocked && let Some(primary) = desired_primary {
             for (index, notification) in self.notifications.iter().enumerate() {
                 let already_created = self
                     .notification_windows
@@ -1035,7 +1388,8 @@ impl ShellApp {
                 tasks.push(Task::done(Message::NewLayerShell { settings, id }));
             }
         }
-        if self.session_menu.open
+        if unlocked
+            && self.session_menu.open
             && let Some(primary) = desired_primary
             && self.session_menu_window.is_none()
         {
@@ -1058,6 +1412,17 @@ impl ShellApp {
     }
 
     fn view(&self, window: window::Id) -> Element<'_, Message> {
+        if let Some(lock_output) = self.lock.windows.get(&window) {
+            let interactive = match lock_output {
+                Some(output_id) => Some(*output_id) == self.primary_output_id(),
+                None => self.lock.windows.len() == 1,
+            };
+            return if interactive {
+                self.lock_interactive_view()
+            } else {
+                self.background_view()
+            };
+        }
         match self.windows.get(&window) {
             Some(WindowRole::Background { .. }) => self.background_view(),
             Some(WindowRole::Panel { .. }) => self.panel_view(),
@@ -1075,6 +1440,135 @@ impl ShellApp {
             .width(Length::Fill)
             .height(Length::Fill)
             .content_fit(ContentFit::Cover)
+            .into()
+    }
+
+    fn lock_interactive_view(&self) -> Element<'_, Message> {
+        let tokens = &self.tokens;
+        let strings = &self.strings;
+        let spacing = &tokens.spacing;
+        let size_body = tokens.typography.font_size_body;
+        let size_small = tokens.typography.font_size_small;
+
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
+        let primary = tokens.colors.primary;
+        items.push(
+            text("FoxyCat")
+                .size(tokens.typography.font_size_title)
+                .style(move |_| style::colored_text_style(primary))
+                .into(),
+        );
+        let clock_tokens = tokens.clone();
+        items.push(
+            column![
+                text(&self.clock.time).size(tokens.typography.font_size_title),
+                text(&self.clock.date)
+                    .size(size_small)
+                    .style(move |_| style::muted_text_style(&clock_tokens)),
+            ]
+            .align_x(Alignment::Center)
+            .spacing(2.0)
+            .into(),
+        );
+        items.push(text(self.lock.display_name.clone()).size(size_body).into());
+        items.push(
+            text(strings.lock_title)
+                .size(size_small)
+                .style(move |_| style::muted_text_style(tokens))
+                .into(),
+        );
+
+        if let Some(error) = &self.lock.error {
+            items.push(info_banner(tokens, error.clone(), tokens.colors.error));
+        }
+        if self.lock.backoff_remaining > 0 {
+            let retry = format!(
+                "{}{}{}",
+                strings.lock_retry_prefix, self.lock.backoff_remaining, strings.lock_retry_suffix
+            );
+            items.push(
+                text(retry)
+                    .size(size_body)
+                    .style(move |_| style::muted_text_style(tokens))
+                    .into(),
+            );
+        } else if let Some(prompt) = &self.lock.prompt {
+            if prompt.requires_input() {
+                items.push(text(prompt.message().to_owned()).size(size_body).into());
+                let input_tokens = tokens.clone();
+                items.push(
+                    text_input(strings.lock_password_placeholder, &self.lock.input)
+                        .id(self.lock_input_id.clone())
+                        .secure(prompt.is_secret())
+                        .padding(spacing.small)
+                        .width(Length::Fill)
+                        .style(move |_, status| style::text_input(&input_tokens, status))
+                        .on_input(|value| Message::LockInputChanged(SecretText(value)))
+                        .on_submit(Message::LockSubmit)
+                        .into(),
+                );
+                let button_tokens = tokens.clone();
+                items.push(
+                    button(text(strings.lock_unlock).size(size_body))
+                        .on_press(Message::LockSubmit)
+                        .padding([spacing.small, spacing.medium])
+                        .width(Length::Fill)
+                        .style(move |_, status| style::primary_button(&button_tokens, status))
+                        .into(),
+                );
+            } else {
+                let color = if matches!(prompt, PamPrompt::Error(_)) {
+                    tokens.colors.error
+                } else {
+                    tokens.colors.text
+                };
+                items.push(
+                    text(prompt.message().to_owned())
+                        .size(size_body)
+                        .style(move |_| style::colored_text_style(color))
+                        .into(),
+                );
+                let button_tokens = tokens.clone();
+                items.push(
+                    button(text(strings.lock_continue).size(size_body))
+                        .on_press(Message::LockSubmit)
+                        .padding([spacing.small, spacing.medium])
+                        .width(Length::Fill)
+                        .style(move |_, status| style::primary_button(&button_tokens, status))
+                        .into(),
+                );
+            }
+        } else {
+            items.push(
+                text(strings.lock_authenticating)
+                    .size(size_body)
+                    .style(move |_| style::muted_text_style(tokens))
+                    .into(),
+            );
+        }
+
+        let card_tokens = tokens.clone();
+        let card = container(
+            column(items)
+                .spacing(spacing.medium)
+                .width(Length::Fill)
+                .align_x(Alignment::Center),
+        )
+        .padding(spacing.large)
+        .width(Length::Fixed(420.0))
+        .style(move |_| style::surface(&card_tokens));
+        let card_layer = container(card)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill);
+        let background = image_widget(self.background.clone())
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .content_fit(ContentFit::Cover);
+        stack([background.into(), card_layer.into()])
+            .width(Length::Fill)
+            .height(Length::Fill)
             .into()
     }
 
@@ -1491,6 +1985,9 @@ pub fn run_shell(locale: Locale) -> Result<(), String> {
 
     let (notification_hub, notification_rx) = spawn_notification_service();
     let (session_action_tx, session_action_rx) = iced::futures::channel::mpsc::unbounded();
+    let (pam_prompt_tx, pam_prompt_rx) = iced::futures::channel::mpsc::unbounded();
+    let (pam_result_tx, pam_result_rx) = iced::futures::channel::mpsc::unbounded();
+    let (lock_tick_tx, lock_tick_rx) = iced::futures::channel::mpsc::unbounded();
 
     let (clock_tx, clock_rx) = iced::futures::channel::mpsc::unbounded();
     spawn_clock(clock_tx, locale);
@@ -1507,6 +2004,9 @@ pub fn run_shell(locale: Locale) -> Result<(), String> {
     let control_slot = ChannelSlot::new(control_rx);
     let notification_slot = ChannelSlot::new(notification_rx);
     let session_action_slot = ChannelSlot::new(session_action_rx);
+    let pam_prompt_slot = ChannelSlot::new(pam_prompt_rx);
+    let pam_result_slot = ChannelSlot::new(pam_result_rx);
+    let lock_tick_slot = ChannelSlot::new(lock_tick_rx);
 
     let boot = move || {
         let mut launcher = LauncherState::new();
@@ -1529,6 +2029,14 @@ pub fn run_shell(locale: Locale) -> Result<(), String> {
             notification_slot: notification_slot.clone(),
             session_action_tx: session_action_tx.clone(),
             session_action_slot: session_action_slot.clone(),
+            pam_prompt_tx: pam_prompt_tx.clone(),
+            pam_result_tx: pam_result_tx.clone(),
+            lock_tick_tx: lock_tick_tx.clone(),
+            pam_prompt_slot: pam_prompt_slot.clone(),
+            pam_result_slot: pam_result_slot.clone(),
+            lock_tick_slot: lock_tick_slot.clone(),
+            lock: LockState::unlocked(),
+            lock_input_id: iced::widget::Id::unique(),
             env_session_id: std::env::var("XDG_SESSION_ID").ok(),
             background: background.clone(),
             panel_height: height,
@@ -1551,6 +2059,10 @@ pub fn run_shell(locale: Locale) -> Result<(), String> {
             text_color: style::to_iced_color(state.tokens.colors.text),
         })
         .subscription(ShellApp::subscription)
+        .on_new_shell(|info| {
+            matches!(info.shell, ShellType::SessionLock)
+                .then_some(Message::SessionLockSurface(info.window))
+        })
         .wl_settings(ExWlSettings {
             layer_settings: LayerShellSettings {
                 start_mode: StartMode::Background,
@@ -1593,6 +2105,9 @@ mod tests {
         let notification_hub = NotificationHub::new(notification_hub_tx);
         let (_notification_tx, notification_rx) = iced::futures::channel::mpsc::unbounded();
         let (session_action_tx, session_action_rx) = iced::futures::channel::mpsc::unbounded();
+        let (pam_prompt_tx, pam_prompt_rx) = iced::futures::channel::mpsc::unbounded();
+        let (pam_result_tx, pam_result_rx) = iced::futures::channel::mpsc::unbounded();
+        let (lock_tick_tx, lock_tick_rx) = iced::futures::channel::mpsc::unbounded();
         let applications = vec![
             Application {
                 desktop_id: "app-a".to_owned(),
@@ -1639,6 +2154,14 @@ mod tests {
             notification_slot: ChannelSlot::new(notification_rx),
             session_action_tx,
             session_action_slot: ChannelSlot::new(session_action_rx),
+            pam_prompt_tx,
+            pam_result_tx,
+            lock_tick_tx,
+            pam_prompt_slot: ChannelSlot::new(pam_prompt_rx),
+            pam_result_slot: ChannelSlot::new(pam_result_rx),
+            lock_tick_slot: ChannelSlot::new(lock_tick_rx),
+            lock: LockState::unlocked(),
+            lock_input_id: iced::widget::Id::unique(),
             env_session_id: None,
             background: load_background(&ShellConfig::default(), &tokens),
             panel_height: panel_height(&tokens),
@@ -1812,7 +2335,7 @@ mod tests {
         let _ = app.update(Message::Control(ControlCommand::ToggleLauncher));
         assert!(!app.launcher.open);
         let _ = app.update(Message::Control(ControlCommand::Lock));
-        let _ = app.update(Message::SessionMenuRequested);
+        assert_eq!(app.lock.phase, LockPhase::Requesting);
     }
 
     /// REQ: FR-SHELL-009 — launching from the launcher closes it on success
@@ -1969,8 +2492,6 @@ mod tests {
         assert_eq!(app.session_menu.confirmation, Some(SessionAction::Shutdown));
         let _ = app.update(Message::SessionMenuCancel);
 
-        let _ = app.update(Message::SessionMenuLock);
-        assert!(app.session_menu.notice.is_some());
         let _ = app.update(Message::SessionMenuSettings);
         assert!(app.session_menu.notice.is_some());
         let _ = app.update(Message::SessionMenuCancel);
@@ -2010,5 +2531,121 @@ mod tests {
         });
         assert!(!app.session_menu.open);
         assert!(app.session_menu_window.is_none());
+    }
+
+    /// REQ: FR-SHELL-011/012/014 — lock requests dismiss overlays, send the
+    /// protocol Lock action, accept PAM prompts with redacted secret input,
+    /// forward replies, apply failure backoff, unlock only after PAM success,
+    /// and reset cleanly when the compositor finishes the lock.
+    #[test]
+    fn lock_request_pam_prompts_backoff_and_unlock_flow() {
+        let mut app = test_app();
+        app.outputs.insert(1, output_snapshot(1, "DP-1", (0, 0)));
+        let _ = app.update(Message::Notifications(vec![NotificationView {
+            id: 1,
+            app_name: "Org.App".to_owned(),
+            app_icon: "icon".to_owned(),
+            summary: "Hello".to_owned(),
+            body: "Body".to_owned(),
+        }]));
+        let _ = app.update(Message::ToggleLauncher);
+        let _ = app.update(Message::SessionMenuRequested);
+        let _ = app.update(Message::Control(ControlCommand::Lock));
+        assert_eq!(app.lock.phase, LockPhase::Requesting);
+        assert!(!app.launcher.open);
+        assert!(!app.session_menu.open);
+        assert!(app.notification_windows.is_empty());
+        assert!(app.launcher_window.is_none());
+        assert!(app.session_menu_window.is_none());
+
+        let lock: ExWlShellCustomActionWithId =
+            Message::LockAction.try_into().expect("Lock action");
+        assert!(format!("{lock:?}").contains("Lock"));
+        let unlock: ExWlShellCustomActionWithId =
+            Message::UnlockAction.try_into().expect("UnLock action");
+        assert!(format!("{unlock:?}").contains("UnLock"));
+
+        // Simulate the compositor lock confirmation without invoking a real
+        // PAM transaction in the unit test.
+        app.lock.phase = LockPhase::Locked;
+        app.lock.attempt_generation = 1;
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        app.lock.reply_tx = Some(reply_tx);
+        let _ = app.update(Message::PamPrompt {
+            generation: 1,
+            prompt: PamPrompt::Secret("Password:".to_owned()),
+        });
+        assert!(matches!(app.lock.prompt, Some(PamPrompt::Secret(_))));
+        assert!(!app.lock.pending_auth);
+        let _ = app.update(Message::LockInputChanged(SecretText("s3cret".to_owned())));
+        assert_eq!(app.lock.input, "s3cret");
+        let formatted = format!("{:?}", SecretText("top-secret".to_owned()));
+        assert!(!formatted.contains("top-secret"), "{formatted}");
+        let _ = app.update(Message::LockSubmit);
+        assert!(app.lock.pending_auth);
+        match reply_rx.recv().unwrap() {
+            PamReply::Input(value) => assert_eq!(value, "s3cret"),
+            other => panic!("expected input reply, got {other:?}"),
+        }
+
+        app.lock.attempt_generation = 2;
+        app.lock.reply_tx = None;
+        let _ = app.update(Message::PamResult {
+            generation: 2,
+            outcome: PamOutcome::Failed("Invalid password".to_owned()),
+        });
+        assert_eq!(app.lock.phase, LockPhase::Locked);
+        assert_eq!(app.lock.failure_count, 1);
+        assert_eq!(app.lock.backoff_remaining, 1);
+        assert!(
+            app.lock
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("Invalid password"))
+        );
+
+        app.lock.backoff_remaining = 2;
+        app.lock.backoff_generation = 9;
+        let _ = app.update(Message::LockTick { generation: 9 });
+        assert_eq!(app.lock.backoff_remaining, 1);
+        let _ = app.update(Message::LockTick { generation: 8 });
+        assert_eq!(app.lock.backoff_remaining, 1, "stale tick ignored");
+
+        app.lock.backoff_remaining = 0;
+        app.lock.reply_tx = None;
+        let _ = app.update(Message::PamResult {
+            generation: 2,
+            outcome: PamOutcome::Success,
+        });
+        assert_eq!(app.lock.phase, LockPhase::Unlocking);
+        assert!(app.lock.error.is_none());
+
+        let _ = app.handle_shell_event(ShellEvent::LockedFinished);
+        assert_eq!(app.lock.phase, LockPhase::Unlocked);
+        assert!(app.lock.windows.is_empty());
+        assert_eq!(
+            app.windows.len(),
+            3,
+            "background, panel, and still-active toast are reconciled after unlock"
+        );
+    }
+
+    /// REQ: FR-SHELL-011 — session lock surfaces created for outputs are
+    /// tracked separately from layer-shell windows and cleared when closed.
+    #[test]
+    fn lock_surface_tracking() {
+        let mut app = test_app();
+        let lock_window = window::Id::unique();
+        let _ = app.handle_shell_event(ShellEvent::NewShell(foxycat_ui::shell::ShellInfo {
+            window: lock_window,
+            shell: ShellType::SessionLock,
+        }));
+        assert!(app.lock.windows.is_empty(), "not tracked while unlocked");
+
+        app.lock.phase = LockPhase::Requesting;
+        let _ = app.update(Message::SessionLockSurface(lock_window));
+        assert!(app.lock.windows.contains_key(&lock_window));
+        let _ = app.update(Message::WindowClosed(lock_window));
+        assert!(!app.lock.windows.contains_key(&lock_window));
     }
 }
