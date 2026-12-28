@@ -1,0 +1,32 @@
+[package]
+name = "foxycat-shell"
+description = "FoxyCat desktop shell implementing SPEC-SHELL-001"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/FoxyCat-dev/foxycat-shell"
+publish = false
+
+[features]
+default = ["tiny-skia"]
+tiny-skia = ["foxycat-ui/tiny-skia"]
+gpu = ["foxycat-ui/wgpu"]
+
+[dependencies]
+foxycat-config = { git = "https://github.com/FoxyCat-dev/foxycat-common", rev = "28133b55de39300c4a135c6e828773cb44069344", package = "foxycat-config" }
+foxycat-ipc = { git = "https://github.com/FoxyCat-dev/foxycat-common", rev = "28133b55de39300c4a135c6e828773cb44069344", package = "foxycat-ipc" }
+foxycat-theme = { git = "https://github.com/FoxyCat-dev/foxycat-common", rev = "28133b55de39300c4a135c6e828773cb44069344", package = "foxycat-theme" }
+foxycat-ui = { git = "https://github.com/FoxyCat-dev/foxycat-common", rev = "28133b55de39300c4a135c6e828773cb44069344", package = "foxycat-ui", default-features = false }
+futures = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zbus = { version = "5.19", default-features = false, features = ["async-io"] }
+
+[dev-dependencies]
+png = "0.18"
+tempfile = "3"
