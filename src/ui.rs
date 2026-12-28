@@ -34,7 +34,7 @@ use foxycat_ui::shell::{
     NewLayerShellSettings, OutputOption, PixelSize, ShellEvent, ShellReceiver, ShellType,
     StartMode, channel, daemon,
 };
-use foxycat_ui::theme::Theme as FoxyTheme;
+use foxycat_ui::theme::{Color as TokenColor, Theme as FoxyTheme};
 use foxycat_ui::{icons, style, surfaces};
 use tracing::{debug, info, warn};
 
@@ -58,6 +58,8 @@ use crate::settings::{
 use crate::wm_ipc::{ShellState, WmIpcCommand, WmIpcEvent, spawn_wm_client_from_env};
 
 const MAX_TITLE_CHARS: usize = 48;
+const PANEL_FLOAT_MARGIN: f32 = 4.0;
+const PANEL_MIN_THICKNESS: f32 = 40.0;
 const TOAST_HEIGHT: f32 = 88.0;
 const NOTIFICATION_WIDTH: u32 = 380;
 const SESSION_MENU_WIDTH: u32 = 300;
@@ -470,12 +472,129 @@ fn load_background(config: &ShellConfig, tokens: &FoxyTheme) -> image_widget::Ha
     )
 }
 
+/// Occupied panel extent in logical pixels: a floating BreezeDark-style panel
+/// thickness plus the wallpaper gap around it. Layer surfaces and overlays use
+/// this value as the reserved/exclusive area from the configured screen edge.
 pub fn panel_height(tokens: &FoxyTheme) -> u32 {
-    let height = (tokens.typography.font_size_body
+    let thickness = (tokens.typography.font_size_body
         + tokens.typography.font_size_small
         + tokens.spacing.small * 2.0)
-        .ceil();
-    (height as u32).max(36)
+        .ceil()
+        .max(PANEL_MIN_THICKNESS);
+    (thickness + PANEL_FLOAT_MARGIN).ceil() as u32
+}
+
+/// Floating panel layer surface: anchored to the configured edge with a small
+/// gap from the screen edges and rounded corners drawn by the panel view. The
+/// exclusive zone equals the total occupied panel height.
+fn panel_layer_settings(
+    edge: surfaces::VerticalEdge,
+    height: u32,
+    output: OutputOption,
+) -> NewLayerShellSettings {
+    let margin = PANEL_FLOAT_MARGIN.ceil() as i32;
+    let thickness = height.saturating_sub(margin as u32).max(1);
+    let edge_margin = match edge {
+        surfaces::VerticalEdge::Top => Margin {
+            top: margin,
+            right: margin,
+            bottom: 0,
+            left: margin,
+        },
+        surfaces::VerticalEdge::Bottom => Margin {
+            top: 0,
+            right: margin,
+            bottom: margin,
+            left: margin,
+        },
+    };
+    NewLayerShellSettings {
+        size: LayerSize::fill_width(thickness),
+        layer: Layer::Top,
+        anchor: Anchor::Left | Anchor::Right | edge.anchor(),
+        exclusive_zone: Some(height as i32),
+        margin: Some(edge_margin),
+        keyboard_interactivity: KeyboardInteractivity::None,
+        output_option: output,
+        ..Default::default()
+    }
+}
+
+/// Floating panel surface: rounded, borderless, slightly translucent dark
+/// surface like Plasma's BreezeDark panel.
+fn panel_background(tokens: &FoxyTheme) -> iced::widget::container::Style {
+    let surface = tokens.colors.surface;
+    let background = TokenColor::new(surface.r, surface.g, surface.b, 0xF0);
+    iced::widget::container::Style {
+        text_color: Some(style::to_iced_color(tokens.colors.text)),
+        background: Some(Background::Color(style::to_iced_color(background))),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: tokens.radii.medium.into(),
+        },
+        ..Default::default()
+    }
+}
+
+/// Flat Breeze-style panel control: transparent at rest, subtle hover/pressed
+/// fill, and a restrained secondary-blue tint for active workspace/launcher
+/// states. No outlines.
+fn panel_button_style(tokens: &FoxyTheme, active: bool, status: button::Status) -> button::Style {
+    let colors = &tokens.colors;
+    let base = colors.surface;
+    let ink = colors.text;
+    let (background, text_color) = match (active, status) {
+        (true, button::Status::Active) => (
+            Some(Background::Color(style::to_iced_color(style::mix(
+                base,
+                colors.secondary,
+                0.28,
+            )))),
+            ink,
+        ),
+        (true, button::Status::Hovered) => (
+            Some(Background::Color(style::to_iced_color(style::mix(
+                base,
+                colors.secondary,
+                0.36,
+            )))),
+            ink,
+        ),
+        (true, button::Status::Pressed) => (
+            Some(Background::Color(style::to_iced_color(style::mix(
+                base,
+                colors.secondary,
+                0.46,
+            )))),
+            ink,
+        ),
+        (true, button::Status::Disabled) => (None, colors.text_muted),
+        (false, button::Status::Active) => (None, ink),
+        (false, button::Status::Hovered) => (
+            Some(Background::Color(style::to_iced_color(style::mix(
+                base, ink, 0.09,
+            )))),
+            ink,
+        ),
+        (false, button::Status::Pressed) => (
+            Some(Background::Color(style::to_iced_color(style::mix(
+                base, ink, 0.15,
+            )))),
+            ink,
+        ),
+        (false, button::Status::Disabled) => (None, colors.text_muted),
+    };
+    button::Style {
+        background,
+        text_color: style::to_iced_color(text_color),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: tokens.radii.small.into(),
+        },
+        ..Default::default()
+    }
 }
 
 pub fn truncate_title(title: &str, max_chars: usize) -> String {
@@ -1714,7 +1833,7 @@ impl ShellApp {
                     } else {
                         surfaces::VerticalEdge::Top
                     };
-                    let settings = surfaces::panel_layer(
+                    let settings = panel_layer_settings(
                         edge,
                         self.panel_height,
                         OutputOption::GlobalName(output_id),
@@ -2174,16 +2293,18 @@ impl ShellApp {
         let tokens = &self.tokens;
         let spacing = &tokens.spacing;
         let size_small = tokens.typography.font_size_small;
+        let size_body = tokens.typography.font_size_body;
 
         let launcher_tokens = tokens.clone();
+        let launcher_active = self.launcher.open;
         let launcher_button = button(
             icons::icon_from(tokens, |icons| &icons.launcher)
-                .width(18)
-                .height(18),
+                .width(20)
+                .height(20),
         )
         .on_press(Message::ToggleLauncher)
-        .padding([spacing.xs, spacing.small])
-        .style(move |_, status| style::secondary_button(&launcher_tokens, status));
+        .padding([6.0, 6.0])
+        .style(move |_, status| panel_button_style(&launcher_tokens, launcher_active, status));
 
         let mut workspace_buttons: Vec<Element<'_, Message>> = Vec::new();
         for workspace in self.wm_state.sorted_workspaces() {
@@ -2193,14 +2314,8 @@ impl ShellApp {
             workspace_buttons.push(
                 button(text(label).size(size_small))
                     .on_press(Message::WorkspaceActivated(workspace.id))
-                    .padding([spacing.xs, spacing.small])
-                    .style(move |_, status| {
-                        if active {
-                            style::primary_button(&button_tokens, status)
-                        } else {
-                            style::secondary_button(&button_tokens, status)
-                        }
-                    })
+                    .padding([5.0, 8.0])
+                    .style(move |_, status| panel_button_style(&button_tokens, active, status))
                     .into(),
             );
         }
@@ -2213,11 +2328,15 @@ impl ShellApp {
             .focused_title()
             .map(|title| truncate_title(title, MAX_TITLE_CHARS))
             .unwrap_or_default();
-        let title_text = text(title).size(size_small).width(Length::Fill);
+        let title_tokens = tokens.clone();
+        let title_text = text(title)
+            .size(size_body)
+            .width(Length::Fill)
+            .style(move |_| style::text_style(&title_tokens));
 
         let clock_tokens = tokens.clone();
         let clock_column = column![
-            text(&self.clock.time).size(size_small),
+            text(&self.clock.time).size(size_body),
             text(&self.clock.date)
                 .size(size_small)
                 .style(move |_| style::muted_text_style(&clock_tokens)),
@@ -2226,22 +2345,22 @@ impl ShellApp {
         .spacing(0.0);
 
         let session_tokens = tokens.clone();
+        let session_active = self.session_menu.open;
         let session_button = button(
             icons::icon_from(tokens, |icons| &icons.power)
-                .width(16)
-                .height(16),
+                .width(18)
+                .height(18),
         )
         .on_press(Message::SessionMenuRequested)
-        .padding([spacing.xs, spacing.small])
-        .style(move |_, status| style::secondary_button(&session_tokens, status));
+        .padding([7.0, 7.0])
+        .style(move |_, status| panel_button_style(&session_tokens, session_active, status));
 
         let surface_tokens = tokens.clone();
         container(
             row![
                 launcher_button,
                 workspace_row,
-                title_text,
-                Space::new().width(spacing.small),
+                container(title_text).padding([0.0, spacing.small]),
                 clock_column,
                 session_button,
             ]
@@ -2249,10 +2368,11 @@ impl ShellApp {
             .align_y(Alignment::Center)
             .width(Length::Fill),
         )
-        .padding([0.0, spacing.small])
+        .padding([0.0, 6.0])
+        .align_y(Alignment::Center)
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(move |_| style::surface(&surface_tokens))
+        .style(move |_| panel_background(&surface_tokens))
         .into()
     }
 
@@ -2992,15 +3112,30 @@ mod tests {
         assert_eq!(truncate_title("abcdefghij", 5), "abcd\u{2026}");
         let tokens = FoxyTheme::default();
         let height = panel_height(&tokens);
-        assert!(height >= 36);
+        assert!(height >= 44);
+        let margin = PANEL_FLOAT_MARGIN as u32;
         for edge in [surfaces::VerticalEdge::Top, surfaces::VerticalEdge::Bottom] {
             let panel =
-                surfaces::panel_layer(edge, height, OutputOption::OutputName("DP-1".to_owned()));
+                panel_layer_settings(edge, height, OutputOption::OutputName("DP-1".to_owned()));
             assert_eq!(panel.layer, Layer::Top);
             assert_eq!(panel.exclusive_zone, Some(height as i32));
             assert_eq!(panel.keyboard_interactivity, KeyboardInteractivity::None);
             assert!(panel.anchor.contains(Anchor::Left));
             assert!(panel.anchor.contains(Anchor::Right));
+            assert_eq!(panel.size, LayerSize::fill_width(height - margin));
+            let panel_margin = panel.margin.expect("floating panel margin");
+            assert_eq!(panel_margin.left, margin as i32);
+            assert_eq!(panel_margin.right, margin as i32);
+            match edge {
+                surfaces::VerticalEdge::Top => {
+                    assert_eq!(panel_margin.top, margin as i32);
+                    assert_eq!(panel_margin.bottom, 0);
+                }
+                surfaces::VerticalEdge::Bottom => {
+                    assert_eq!(panel_margin.top, 0);
+                    assert_eq!(panel_margin.bottom, margin as i32);
+                }
+            }
         }
         assert_eq!(
             surfaces::background_layer(OutputOption::LastOutput).layer,
