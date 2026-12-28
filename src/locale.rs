@@ -21,7 +21,22 @@ pub struct ShellStrings {
     pub launch_failed: &'static str,
     pub applications: &'static str,
     pub workspaces: &'static str,
-    pub session_menu_pending: &'static str,
+    pub session_lock: &'static str,
+    pub session_logout: &'static str,
+    pub session_restart: &'static str,
+    pub session_shutdown: &'static str,
+    pub session_suspend: &'static str,
+    pub session_settings: &'static str,
+    pub session_cancel: &'static str,
+    pub session_confirm: &'static str,
+    pub session_working: &'static str,
+    pub session_error: &'static str,
+    pub lock_pending: &'static str,
+    pub settings_pending: &'static str,
+    pub logout_confirm: &'static str,
+    pub restart_confirm: &'static str,
+    pub shutdown_confirm: &'static str,
+    pub suspend_confirm: &'static str,
 }
 
 const EN: ShellStrings = ShellStrings {
@@ -30,7 +45,22 @@ const EN: ShellStrings = ShellStrings {
     launch_failed: "Could not launch application",
     applications: "Applications",
     workspaces: "Workspaces",
-    session_menu_pending: "Session menu is coming in a later milestone",
+    session_lock: "Lock",
+    session_logout: "Log Out\u{2026}",
+    session_restart: "Restart\u{2026}",
+    session_shutdown: "Shut Down\u{2026}",
+    session_suspend: "Suspend",
+    session_settings: "Settings\u{2026}",
+    session_cancel: "Cancel",
+    session_confirm: "Confirm",
+    session_working: "Requesting logind action\u{2026}",
+    session_error: "Session action failed",
+    lock_pending: "Lock screen is coming in a later milestone",
+    settings_pending: "Settings window is coming in a later milestone",
+    logout_confirm: "Log out of this session?",
+    restart_confirm: "Restart this computer?",
+    shutdown_confirm: "Shut down this computer?",
+    suspend_confirm: "Suspend this computer?",
 };
 
 const JA: ShellStrings = ShellStrings {
@@ -39,7 +69,22 @@ const JA: ShellStrings = ShellStrings {
     launch_failed: "アプリケーションを起動できませんでした",
     applications: "アプリケーション",
     workspaces: "ワークスペース",
-    session_menu_pending: "セッションメニューは今後のマイルストーンで追加予定です",
+    session_lock: "ロック",
+    session_logout: "ログアウト\u{2026}",
+    session_restart: "再起動\u{2026}",
+    session_shutdown: "シャットダウン\u{2026}",
+    session_suspend: "サスペンド",
+    session_settings: "設定\u{2026}",
+    session_cancel: "キャンセル",
+    session_confirm: "確認",
+    session_working: "logind に要求しています\u{2026}",
+    session_error: "セッション操作に失敗しました",
+    lock_pending: "ロック画面は今後のマイルストーンで追加予定です",
+    settings_pending: "設定ウィンドウは今後のマイルストーンで追加予定です",
+    logout_confirm: "このセッションからログアウトしますか？",
+    restart_confirm: "このコンピューターを再起動しますか？",
+    shutdown_confirm: "このコンピューターをシャットダウンしますか？",
+    suspend_confirm: "このコンピューターをサスペンドしますか？",
 };
 
 impl ShellStrings {
@@ -233,7 +278,22 @@ mod tests {
                 strings.launch_failed,
                 strings.applications,
                 strings.workspaces,
-                strings.session_menu_pending,
+                strings.session_lock,
+                strings.session_logout,
+                strings.session_restart,
+                strings.session_shutdown,
+                strings.session_suspend,
+                strings.session_settings,
+                strings.session_cancel,
+                strings.session_confirm,
+                strings.session_working,
+                strings.session_error,
+                strings.lock_pending,
+                strings.settings_pending,
+                strings.logout_confirm,
+                strings.restart_confirm,
+                strings.shutdown_confirm,
+                strings.suspend_confirm,
             ] {
                 assert!(!value.is_empty());
             }
@@ -241,6 +301,8 @@ mod tests {
         assert_ne!(en.launcher_placeholder, ja.launcher_placeholder);
         assert_ne!(en.no_applications, ja.no_applications);
         assert_ne!(en.launch_failed, ja.launch_failed);
+        assert_ne!(en.session_logout, ja.session_logout);
+        assert_ne!(en.shutdown_confirm, ja.shutdown_confirm);
     }
 
     /// REQ: FR-SHELL-016 — localized clock/date formatting.

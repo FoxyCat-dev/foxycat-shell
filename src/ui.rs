@@ -29,9 +29,9 @@ use foxycat_ui::iced::{
 };
 use foxycat_ui::outputs::logical_position;
 use foxycat_ui::shell::{
-    ExWlSettings, ExWlShellCustomAction, ExWlShellCustomActionWithId, KeyboardInteractivity,
-    LayerShellSettings, NewLayerShellSettings, OutputOption, ShellEvent, ShellReceiver, StartMode,
-    channel, daemon,
+    Anchor, ExWlSettings, ExWlShellCustomAction, ExWlShellCustomActionWithId,
+    KeyboardInteractivity, Layer, LayerShellSettings, LayerSize, Margin, NewLayerShellSettings,
+    OutputOption, ShellEvent, ShellReceiver, StartMode, channel, daemon,
 };
 use foxycat_ui::theme::Theme as FoxyTheme;
 use foxycat_ui::{icons, style, surfaces};
@@ -44,9 +44,15 @@ use crate::launcher::{
     spawn_application,
 };
 use crate::locale::{DateSnapshot, Locale, ShellStrings, now_datetime};
+use crate::logind::{SessionAction, SessionActionResult, spawn_action as spawn_session_action};
+use crate::notifications::{NotificationHub, NotificationView, spawn_notification_service};
 use crate::wm_ipc::{ShellState, WmIpcCommand, WmIpcEvent, spawn_wm_client_from_env};
 
 const MAX_TITLE_CHARS: usize = 48;
+const TOAST_HEIGHT: f32 = 88.0;
+const NOTIFICATION_WIDTH: u32 = 380;
+const SESSION_MENU_WIDTH: u32 = 300;
+const SESSION_MENU_HEIGHT: u32 = 360;
 
 #[derive(Clone)]
 struct ChannelSlot<T>(Arc<Mutex<Option<UnboundedReceiver<T>>>>);
@@ -82,13 +88,26 @@ impl OutputSnapshot {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WindowRole {
-    Background { output_id: u32 },
-    Panel { output_id: u32 },
-    Launcher { output_id: u32 },
+    Background {
+        output_id: u32,
+    },
+    Panel {
+        output_id: u32,
+    },
+    Launcher {
+        output_id: u32,
+    },
+    Notifications {
+        output_id: u32,
+        notification_id: u32,
+    },
+    SessionMenu {
+        output_id: u32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LauncherKey {
+enum ShellKey {
     Escape,
     Previous,
     Next,
@@ -105,9 +124,9 @@ enum Message {
     Wm(WmIpcEvent),
     Clock(DateSnapshot),
     Control(ControlCommand),
-    LauncherKey {
+    KeyPressed {
         window: window::Id,
-        key: LauncherKey,
+        key: ShellKey,
     },
     LauncherQueryChanged(String),
     LauncherSubmit,
@@ -115,7 +134,15 @@ enum Message {
     CloseLauncher,
     ToggleLauncher,
     WorkspaceActivated(u64),
+    Notifications(Vec<NotificationView>),
+    DismissNotification(u32),
     SessionMenuRequested,
+    SessionMenuAction(SessionAction),
+    SessionMenuConfirm,
+    SessionMenuCancel,
+    SessionMenuLock,
+    SessionMenuSettings,
+    SessionActionResult(SessionActionResult),
 }
 
 impl TryInto<ExWlShellCustomActionWithId> for Message {
@@ -162,6 +189,26 @@ fn control_stream(slot: &ChannelSlot<ControlCommand>) -> BoxStream<'static, Mess
     .boxed()
 }
 
+fn notification_stream(slot: &ChannelSlot<Vec<NotificationView>>) -> BoxStream<'static, Message> {
+    let receiver = slot.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+    futures::stream::unfold(receiver, |receiver| async move {
+        let mut receiver = receiver?;
+        let value = receiver.next().await?;
+        Some((Message::Notifications(value), Some(receiver)))
+    })
+    .boxed()
+}
+
+fn session_action_stream(slot: &ChannelSlot<SessionActionResult>) -> BoxStream<'static, Message> {
+    let receiver = slot.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+    futures::stream::unfold(receiver, |receiver| async move {
+        let mut receiver = receiver?;
+        let value = receiver.next().await?;
+        Some((Message::SessionActionResult(value), Some(receiver)))
+    })
+    .boxed()
+}
+
 fn raw_event_filter(
     event: iced::Event,
     _status: iced::event::Status,
@@ -169,17 +216,17 @@ fn raw_event_filter(
 ) -> Option<Message> {
     match event {
         iced::Event::Keyboard(KeyboardEvent::KeyPressed { key, .. }) => match key {
-            Key::Named(Named::Escape) => Some(Message::LauncherKey {
+            Key::Named(Named::Escape) => Some(Message::KeyPressed {
                 window,
-                key: LauncherKey::Escape,
+                key: ShellKey::Escape,
             }),
-            Key::Named(Named::ArrowUp) => Some(Message::LauncherKey {
+            Key::Named(Named::ArrowUp) => Some(Message::KeyPressed {
                 window,
-                key: LauncherKey::Previous,
+                key: ShellKey::Previous,
             }),
-            Key::Named(Named::ArrowDown) => Some(Message::LauncherKey {
+            Key::Named(Named::ArrowDown) => Some(Message::KeyPressed {
                 window,
-                key: LauncherKey::Next,
+                key: ShellKey::Next,
             }),
             _ => None,
         },
@@ -284,6 +331,149 @@ fn application_icon(app: &Application, tokens: &FoxyTheme) -> image_widget::Hand
     icons::icon_handle(&tokens.icons.launcher)
 }
 
+fn notification_icon(app_icon: &str, tokens: &FoxyTheme) -> image_widget::Handle {
+    if !app_icon.trim().is_empty()
+        && let Some(path) = resolve_icon_path_from_env(Some(app_icon))
+        && image::image_dimensions(&path).is_ok()
+    {
+        return image_widget::Handle::from_path(path);
+    }
+    icons::icon_handle(&tokens.icons.launcher)
+}
+
+fn notification_overlay_settings(
+    tokens: &FoxyTheme,
+    panel_bottom: bool,
+    panel_height: u32,
+    primary_output: u32,
+    index: usize,
+) -> NewLayerShellSettings {
+    let height = TOAST_HEIGHT.ceil() as u32;
+    let mut settings = corner_overlay_settings(
+        tokens,
+        panel_bottom,
+        panel_height,
+        primary_output,
+        NOTIFICATION_WIDTH,
+        height,
+        KeyboardInteractivity::None,
+    );
+    let stack_offset = (index as f32 * (TOAST_HEIGHT + tokens.spacing.small)).ceil() as i32;
+    if let Some(margin) = &mut settings.margin {
+        if panel_bottom {
+            margin.bottom += stack_offset;
+        } else {
+            margin.top += stack_offset;
+        }
+    }
+    settings
+}
+
+fn corner_overlay_settings(
+    tokens: &FoxyTheme,
+    panel_bottom: bool,
+    panel_height: u32,
+    primary_output: u32,
+    width: u32,
+    height: u32,
+    keyboard_interactivity: KeyboardInteractivity,
+) -> NewLayerShellSettings {
+    let offset = panel_height as i32 + tokens.spacing.small.ceil() as i32;
+    let anchor = if panel_bottom {
+        Anchor::Bottom | Anchor::Right
+    } else {
+        Anchor::Top | Anchor::Right
+    };
+    let margin = Margin {
+        top: if panel_bottom { 0 } else { offset },
+        right: tokens.spacing.small.ceil() as i32,
+        bottom: if panel_bottom { offset } else { 0 },
+        left: 0,
+    };
+    NewLayerShellSettings {
+        size: LayerSize::px(width, height),
+        layer: Layer::Overlay,
+        anchor,
+        exclusive_zone: None,
+        margin: Some(margin),
+        keyboard_interactivity,
+        output_option: OutputOption::GlobalName(primary_output),
+        ..Default::default()
+    }
+}
+
+fn session_action_label(strings: &ShellStrings, action: SessionAction) -> &'static str {
+    match action {
+        SessionAction::Logout => strings.session_logout,
+        SessionAction::Restart => strings.session_restart,
+        SessionAction::Shutdown => strings.session_shutdown,
+        SessionAction::Suspend => strings.session_suspend,
+    }
+}
+
+fn session_action_confirm(strings: &ShellStrings, action: SessionAction) -> &'static str {
+    match action {
+        SessionAction::Logout => strings.logout_confirm,
+        SessionAction::Restart => strings.restart_confirm,
+        SessionAction::Shutdown => strings.shutdown_confirm,
+        SessionAction::Suspend => strings.suspend_confirm,
+    }
+}
+
+fn session_menu_button(
+    tokens: &FoxyTheme,
+    icon_handle: image_widget::Handle,
+    label: String,
+    message: Message,
+) -> Element<'static, Message> {
+    let style_tokens = tokens.clone();
+    let spacing = &tokens.spacing;
+    let size = tokens.typography.font_size_body;
+    let content = row![
+        image_widget(icon_handle).width(18).height(18),
+        text(label).size(size),
+    ]
+    .spacing(spacing.small)
+    .align_y(Alignment::Center)
+    .width(Length::Fill);
+    button(content)
+        .on_press(message)
+        .padding([spacing.xs, spacing.small])
+        .width(Length::Fill)
+        .style(move |_, status| style::secondary_button(&style_tokens, status))
+        .into()
+}
+
+fn info_banner<'a>(
+    tokens: &FoxyTheme,
+    message: String,
+    color: foxycat_ui::theme::Color,
+) -> Element<'a, Message> {
+    let style_tokens = tokens.clone();
+    let text_size = tokens.typography.font_size_small;
+    container(
+        text(message)
+            .size(text_size)
+            .style(move |_| style::colored_text_style(color)),
+    )
+    .padding(style_tokens.spacing.xs)
+    .width(Length::Fill)
+    .style(move |_| iced::widget::container::Style {
+        background: Some(Background::Color(style::to_iced_color(style::mix(
+            style_tokens.colors.surface,
+            color,
+            0.18,
+        )))),
+        border: Border {
+            color: style::to_iced_color(style::mix(style_tokens.colors.border, color, 0.4)),
+            width: 1.0,
+            radius: style_tokens.radii.small.into(),
+        },
+        ..Default::default()
+    })
+    .into()
+}
+
 struct LauncherState {
     open: bool,
     query: String,
@@ -304,6 +494,15 @@ impl LauncherState {
     }
 }
 
+#[derive(Debug, Default)]
+struct SessionMenuState {
+    open: bool,
+    confirmation: Option<SessionAction>,
+    pending: Option<SessionAction>,
+    notice: Option<String>,
+    error: Option<String>,
+}
+
 struct ShellApp {
     shell_events: ShellReceiver,
     tokens: FoxyTheme,
@@ -317,11 +516,20 @@ struct ShellApp {
     wm_slot: ChannelSlot<WmIpcEvent>,
     clock_slot: ChannelSlot<DateSnapshot>,
     control_slot: ChannelSlot<ControlCommand>,
+    notification_hub: NotificationHub,
+    notifications: Vec<NotificationView>,
+    notification_slot: ChannelSlot<Vec<NotificationView>>,
+    session_action_tx: UnboundedSender<SessionActionResult>,
+    session_action_slot: ChannelSlot<SessionActionResult>,
+    env_session_id: Option<String>,
     background: image_widget::Handle,
     panel_height: u32,
     outputs: BTreeMap<u32, OutputSnapshot>,
     windows: HashMap<window::Id, WindowRole>,
     launcher_window: Option<window::Id>,
+    notification_windows: Vec<(u32, window::Id)>,
+    session_menu_window: Option<window::Id>,
+    session_menu: SessionMenuState,
     clock: DateSnapshot,
     launcher_input_id: iced::widget::Id,
 }
@@ -335,6 +543,8 @@ impl ShellApp {
             Subscription::run_with(self.wm_slot.clone(), wm_stream),
             Subscription::run_with(self.clock_slot.clone(), clock_stream),
             Subscription::run_with(self.control_slot.clone(), control_stream),
+            Subscription::run_with(self.notification_slot.clone(), notification_stream),
+            Subscription::run_with(self.session_action_slot.clone(), session_action_stream),
         ])
     }
 
@@ -343,13 +553,29 @@ impl ShellApp {
             Message::NewLayerShell { .. } => Task::none(),
             Message::Shell(event) => self.handle_shell_event(event),
             Message::WindowClosed(window) => {
-                if let Some(role) = self.windows.remove(&window)
-                    && matches!(role, WindowRole::Launcher { .. })
-                    && self.launcher_window == Some(window)
-                {
-                    self.launcher_window = None;
-                    self.launcher.open = false;
-                    self.launcher.error = None;
+                if let Some(role) = self.windows.remove(&window) {
+                    match role {
+                        WindowRole::Launcher { .. } if self.launcher_window == Some(window) => {
+                            self.launcher_window = None;
+                            self.launcher.open = false;
+                            self.launcher.error = None;
+                        }
+                        WindowRole::Notifications {
+                            notification_id, ..
+                        } => {
+                            self.notification_windows
+                                .retain(|(_, existing)| *existing != window);
+                            let _ = notification_id;
+                        }
+                        WindowRole::SessionMenu { .. }
+                            if self.session_menu_window == Some(window) =>
+                        {
+                            self.session_menu_window = None;
+                            self.session_menu.open = false;
+                            self.session_menu.confirmation = None;
+                        }
+                        _ => {}
+                    }
                 }
                 Task::none()
             }
@@ -381,21 +607,32 @@ impl ShellApp {
                 }
             },
             Message::ToggleLauncher => self.toggle_launcher(),
-            Message::LauncherKey { window, key } => {
-                if self.launcher_window != Some(window) || !self.launcher.open {
-                    return Task::none();
+            Message::KeyPressed { window, key } => {
+                if self.launcher_window == Some(window) && self.launcher.open {
+                    return match key {
+                        ShellKey::Escape => self.close_launcher(),
+                        ShellKey::Previous => {
+                            self.move_launcher_selection(false);
+                            Task::none()
+                        }
+                        ShellKey::Next => {
+                            self.move_launcher_selection(true);
+                            Task::none()
+                        }
+                    };
                 }
-                match key {
-                    LauncherKey::Escape => self.close_launcher(),
-                    LauncherKey::Previous => {
-                        self.move_launcher_selection(false);
-                        Task::none()
+                if self.session_menu_window == Some(window)
+                    && self.session_menu.open
+                    && key == ShellKey::Escape
+                {
+                    if self.session_menu.confirmation.take().is_some() {
+                        self.session_menu.notice = None;
+                        self.session_menu.error = None;
+                        return Task::none();
                     }
-                    LauncherKey::Next => {
-                        self.move_launcher_selection(true);
-                        Task::none()
-                    }
+                    return self.close_session_menu();
                 }
+                Task::none()
             }
             Message::LauncherQueryChanged(query) => {
                 self.launcher.query = query;
@@ -415,10 +652,121 @@ impl ShellApp {
                 }
                 Task::none()
             }
-            Message::SessionMenuRequested => {
-                info!("session menu requested; power/session actions land in a later milestone");
+            Message::Notifications(notifications) => {
+                self.notifications = notifications;
+                let mut tasks = Vec::new();
+                for (_, window) in self.notification_windows.drain(..) {
+                    self.windows.remove(&window);
+                    tasks.push(iced::window::close(window));
+                }
+                tasks.push(self.reconcile_windows());
+                Task::batch(tasks)
+            }
+            Message::DismissNotification(id) => {
+                self.notification_hub.dismiss_by_user(id);
                 Task::none()
             }
+            Message::SessionMenuRequested => self.toggle_session_menu(),
+            Message::SessionMenuAction(action) => match action {
+                SessionAction::Logout | SessionAction::Restart | SessionAction::Shutdown => {
+                    self.session_menu.confirmation = Some(action);
+                    self.session_menu.notice = None;
+                    self.session_menu.error = None;
+                    Task::none()
+                }
+                SessionAction::Suspend => self.start_session_action(action),
+            },
+            Message::SessionMenuConfirm => {
+                if let Some(action) = self.session_menu.confirmation.take() {
+                    self.start_session_action(action)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::SessionMenuCancel => {
+                self.session_menu.confirmation = None;
+                self.session_menu.notice = None;
+                self.session_menu.error = None;
+                Task::none()
+            }
+            Message::SessionMenuLock => {
+                self.session_menu.notice = Some(self.strings.lock_pending.to_owned());
+                self.session_menu.error = None;
+                info!("lock requested from session menu; lock UI arrives in a later milestone");
+                Task::none()
+            }
+            Message::SessionMenuSettings => {
+                self.session_menu.notice = Some(self.strings.settings_pending.to_owned());
+                self.session_menu.error = None;
+                info!(
+                    "settings requested from session menu; settings window arrives in a later milestone"
+                );
+                Task::none()
+            }
+            Message::SessionActionResult(result) => {
+                self.session_menu.pending = None;
+                self.session_menu.confirmation = None;
+                match result.result {
+                    Ok(()) => {
+                        self.session_menu.notice = None;
+                        self.session_menu.error = None;
+                        self.close_session_menu()
+                    }
+                    Err(error) => {
+                        warn!(
+                            action = result.action.label_key(),
+                            %error,
+                            "session/power action failed"
+                        );
+                        self.session_menu.open = true;
+                        self.session_menu.notice = None;
+                        self.session_menu.error =
+                            Some(format!("{}: {error}", self.strings.session_error));
+                        self.reconcile_windows()
+                    }
+                }
+            }
+        }
+    }
+
+    fn start_session_action(&mut self, action: SessionAction) -> Task<Message> {
+        self.session_menu.confirmation = None;
+        self.session_menu.notice = None;
+        self.session_menu.error = None;
+        self.session_menu.pending = Some(action);
+        spawn_session_action(
+            action,
+            self.env_session_id.clone(),
+            self.session_action_tx.clone(),
+        );
+        Task::none()
+    }
+
+    fn toggle_session_menu(&mut self) -> Task<Message> {
+        if self.session_menu.pending.is_some() {
+            return Task::none();
+        }
+        if self.session_menu.open {
+            self.close_session_menu()
+        } else {
+            self.session_menu.open = true;
+            self.session_menu.confirmation = None;
+            self.session_menu.notice = None;
+            self.session_menu.error = None;
+            self.reconcile_windows()
+        }
+    }
+
+    fn close_session_menu(&mut self) -> Task<Message> {
+        self.session_menu.open = false;
+        self.session_menu.confirmation = None;
+        self.session_menu.notice = None;
+        self.session_menu.error = None;
+        if let Some(window) = self.session_menu_window.take() {
+            self.windows.remove(&window);
+            iced::window::close(window)
+        } else {
+            Task::none()
         }
     }
 
@@ -556,6 +904,19 @@ impl ShellApp {
                 WindowRole::Launcher { output_id } => {
                     self.launcher.open && desired_primary == Some(output_id)
                 }
+                WindowRole::Notifications {
+                    output_id,
+                    notification_id,
+                } => {
+                    desired_primary == Some(output_id)
+                        && self
+                            .notifications
+                            .iter()
+                            .any(|notification| notification.id == notification_id)
+                }
+                WindowRole::SessionMenu { output_id } => {
+                    self.session_menu.open && desired_primary == Some(output_id)
+                }
             };
             if !valid {
                 remove.push(*window);
@@ -563,10 +924,18 @@ impl ShellApp {
         }
         for window in remove {
             if let Some(role) = self.windows.remove(&window) {
-                if matches!(role, WindowRole::Launcher { .. })
-                    && self.launcher_window == Some(window)
-                {
-                    self.launcher_window = None;
+                match role {
+                    WindowRole::Launcher { .. } if self.launcher_window == Some(window) => {
+                        self.launcher_window = None;
+                    }
+                    WindowRole::Notifications { .. } => {
+                        self.notification_windows
+                            .retain(|(_, existing)| *existing != window);
+                    }
+                    WindowRole::SessionMenu { .. } if self.session_menu_window == Some(window) => {
+                        self.session_menu_window = None;
+                    }
+                    _ => {}
                 }
                 tasks.push(iced::window::close(window));
             }
@@ -576,6 +945,16 @@ impl ShellApp {
             self.launcher.open = false;
             self.launcher.error = None;
             if let Some(window) = self.launcher_window.take() {
+                self.windows.remove(&window);
+                tasks.push(iced::window::close(window));
+            }
+        }
+        if self.session_menu.open && desired_primary.is_none() {
+            self.session_menu.open = false;
+            self.session_menu.confirmation = None;
+            self.session_menu.notice = None;
+            self.session_menu.error = None;
+            if let Some(window) = self.session_menu_window.take() {
                 self.windows.remove(&window);
                 tasks.push(iced::window::close(window));
             }
@@ -628,6 +1007,53 @@ impl ShellApp {
                 .insert(id, WindowRole::Launcher { output_id: primary });
             tasks.push(Task::done(Message::NewLayerShell { settings, id }));
         }
+        if let Some(primary) = desired_primary {
+            for (index, notification) in self.notifications.iter().enumerate() {
+                let already_created = self
+                    .notification_windows
+                    .iter()
+                    .any(|(id, _)| *id == notification.id);
+                if already_created {
+                    continue;
+                }
+                let id = window::Id::unique();
+                let settings = notification_overlay_settings(
+                    &self.tokens,
+                    self.config.panel.is_bottom(),
+                    self.panel_height,
+                    primary,
+                    index,
+                );
+                self.notification_windows.push((notification.id, id));
+                self.windows.insert(
+                    id,
+                    WindowRole::Notifications {
+                        output_id: primary,
+                        notification_id: notification.id,
+                    },
+                );
+                tasks.push(Task::done(Message::NewLayerShell { settings, id }));
+            }
+        }
+        if self.session_menu.open
+            && let Some(primary) = desired_primary
+            && self.session_menu_window.is_none()
+        {
+            let id = window::Id::unique();
+            let settings = corner_overlay_settings(
+                &self.tokens,
+                self.config.panel.is_bottom(),
+                self.panel_height,
+                primary,
+                SESSION_MENU_WIDTH,
+                SESSION_MENU_HEIGHT,
+                KeyboardInteractivity::Exclusive,
+            );
+            self.session_menu_window = Some(id);
+            self.windows
+                .insert(id, WindowRole::SessionMenu { output_id: primary });
+            tasks.push(Task::done(Message::NewLayerShell { settings, id }));
+        }
         Task::batch(tasks)
     }
 
@@ -636,6 +1062,10 @@ impl ShellApp {
             Some(WindowRole::Background { .. }) => self.background_view(),
             Some(WindowRole::Panel { .. }) => self.panel_view(),
             Some(WindowRole::Launcher { .. }) => self.launcher_view(),
+            Some(WindowRole::Notifications {
+                notification_id, ..
+            }) => self.notifications_view(*notification_id),
+            Some(WindowRole::SessionMenu { .. }) => self.session_menu_view(),
             None => empty_view(),
         }
     }
@@ -895,6 +1325,152 @@ impl ShellApp {
             .height(Length::Fill)
             .into()
     }
+
+    fn notifications_view(&self, notification_id: u32) -> Element<'_, Message> {
+        let Some(notification) = self
+            .notifications
+            .iter()
+            .find(|notification| notification.id == notification_id)
+        else {
+            return empty_view();
+        };
+        let tokens = &self.tokens;
+        let spacing = &tokens.spacing;
+        let size_body = tokens.typography.font_size_body;
+        let size_small = tokens.typography.font_size_small;
+        let id = notification.id;
+
+        let toast_tokens = tokens.clone();
+        let app_name = text(notification.app_name.clone())
+            .size(size_small)
+            .style(move |_| style::muted_text_style(tokens));
+        let summary = text(notification.summary.clone()).size(size_body);
+        let body = text(notification.body.clone())
+            .size(size_small)
+            .style(move |_| style::muted_text_style(tokens));
+        let content = row![
+            image_widget(notification_icon(&notification.app_icon, tokens))
+                .width(24)
+                .height(24),
+            column![app_name, summary, body]
+                .spacing(1.0)
+                .width(Length::Fill),
+        ]
+        .spacing(spacing.small)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .padding(spacing.small);
+        button(content)
+            .on_press(Message::DismissNotification(id))
+            .padding(0)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_, status| {
+                let mut toast_style = style::secondary_button(&toast_tokens, status);
+                toast_style.border.radius = 0.0.into();
+                toast_style
+            })
+            .into()
+    }
+
+    fn session_menu_view(&self) -> Element<'_, Message> {
+        let tokens = &self.tokens;
+        let strings = &self.strings;
+        let spacing = &tokens.spacing;
+        let size_body = tokens.typography.font_size_body;
+        let size_small = tokens.typography.font_size_small;
+
+        let mut children: Vec<Element<'_, Message>> = Vec::new();
+        if let Some(error) = &self.session_menu.error {
+            children.push(info_banner(tokens, error.clone(), tokens.colors.error));
+        } else if let Some(notice) = &self.session_menu.notice {
+            children.push(info_banner(tokens, notice.clone(), tokens.colors.warning));
+        }
+
+        if let Some(pending) = self.session_menu.pending {
+            children.push(
+                text(strings.session_working)
+                    .size(size_body)
+                    .style(move |_| style::muted_text_style(tokens))
+                    .into(),
+            );
+            children.push(
+                text(session_action_label(strings, pending))
+                    .size(size_small)
+                    .style(move |_| style::muted_text_style(tokens))
+                    .into(),
+            );
+        } else if let Some(action) = self.session_menu.confirmation {
+            children.push(
+                text(session_action_confirm(strings, action))
+                    .size(size_body)
+                    .into(),
+            );
+            let cancel_tokens = tokens.clone();
+            let confirm_tokens = tokens.clone();
+            let cancel = button(text(strings.session_cancel).size(size_body))
+                .on_press(Message::SessionMenuCancel)
+                .padding([spacing.xs, spacing.small])
+                .width(Length::Fill)
+                .style(move |_, status| style::secondary_button(&cancel_tokens, status));
+            let confirm = button(text(strings.session_confirm).size(size_body))
+                .on_press(Message::SessionMenuConfirm)
+                .padding([spacing.xs, spacing.small])
+                .width(Length::Fill)
+                .style(move |_, status| style::primary_button(&confirm_tokens, status));
+            children.push(
+                row![cancel, confirm]
+                    .spacing(spacing.small)
+                    .width(Length::Fill)
+                    .into(),
+            );
+        } else {
+            children.push(session_menu_button(
+                tokens,
+                icons::icon_handle(&tokens.icons.lock),
+                strings.session_lock.to_owned(),
+                Message::SessionMenuLock,
+            ));
+            children.push(session_menu_button(
+                tokens,
+                icons::icon_handle(&tokens.icons.logout),
+                strings.session_logout.to_owned(),
+                Message::SessionMenuAction(SessionAction::Logout),
+            ));
+            children.push(session_menu_button(
+                tokens,
+                icons::icon_handle(&tokens.icons.reboot),
+                strings.session_restart.to_owned(),
+                Message::SessionMenuAction(SessionAction::Restart),
+            ));
+            children.push(session_menu_button(
+                tokens,
+                icons::icon_handle(&tokens.icons.power),
+                strings.session_shutdown.to_owned(),
+                Message::SessionMenuAction(SessionAction::Shutdown),
+            ));
+            children.push(session_menu_button(
+                tokens,
+                icons::icon_handle(&tokens.icons.suspend),
+                strings.session_suspend.to_owned(),
+                Message::SessionMenuAction(SessionAction::Suspend),
+            ));
+            children.push(session_menu_button(
+                tokens,
+                icons::icon_handle(&tokens.icons.settings),
+                strings.session_settings.to_owned(),
+                Message::SessionMenuSettings,
+            ));
+        }
+
+        let root_tokens = tokens.clone();
+        container(column(children).spacing(spacing.xs).width(Length::Fill))
+            .padding(spacing.small)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_| style::background(&root_tokens))
+            .into()
+    }
 }
 
 pub fn run_shell(locale: Locale) -> Result<(), String> {
@@ -913,6 +1489,9 @@ pub fn run_shell(locale: Locale) -> Result<(), String> {
     let (control_tx, control_rx) = iced::futures::channel::mpsc::unbounded();
     spawn_control_service(control_tx)?;
 
+    let (notification_hub, notification_rx) = spawn_notification_service();
+    let (session_action_tx, session_action_rx) = iced::futures::channel::mpsc::unbounded();
+
     let (clock_tx, clock_rx) = iced::futures::channel::mpsc::unbounded();
     spawn_clock(clock_tx, locale);
 
@@ -926,6 +1505,8 @@ pub fn run_shell(locale: Locale) -> Result<(), String> {
     let wm_slot = ChannelSlot::new(wm_event_rx);
     let clock_slot = ChannelSlot::new(clock_rx);
     let control_slot = ChannelSlot::new(control_rx);
+    let notification_slot = ChannelSlot::new(notification_rx);
+    let session_action_slot = ChannelSlot::new(session_action_rx);
 
     let boot = move || {
         let mut launcher = LauncherState::new();
@@ -943,11 +1524,20 @@ pub fn run_shell(locale: Locale) -> Result<(), String> {
             wm_slot: wm_slot.clone(),
             clock_slot: clock_slot.clone(),
             control_slot: control_slot.clone(),
+            notification_hub: notification_hub.clone(),
+            notifications: Vec::new(),
+            notification_slot: notification_slot.clone(),
+            session_action_tx: session_action_tx.clone(),
+            session_action_slot: session_action_slot.clone(),
+            env_session_id: std::env::var("XDG_SESSION_ID").ok(),
             background: background.clone(),
             panel_height: height,
             outputs: BTreeMap::new(),
             windows: HashMap::new(),
             launcher_window: None,
+            notification_windows: Vec::new(),
+            session_menu_window: None,
+            session_menu: SessionMenuState::default(),
             clock: initial_clock.clone(),
             launcher_input_id: iced::widget::Id::unique(),
         };
@@ -999,6 +1589,10 @@ mod tests {
         let (_wm_tx, wm_rx) = iced::futures::channel::mpsc::unbounded();
         let (_clock_tx, clock_rx) = iced::futures::channel::mpsc::unbounded();
         let (_control_tx, control_rx) = iced::futures::channel::mpsc::unbounded();
+        let (notification_hub_tx, _notification_hub_rx) = iced::futures::channel::mpsc::unbounded();
+        let notification_hub = NotificationHub::new(notification_hub_tx);
+        let (_notification_tx, notification_rx) = iced::futures::channel::mpsc::unbounded();
+        let (session_action_tx, session_action_rx) = iced::futures::channel::mpsc::unbounded();
         let applications = vec![
             Application {
                 desktop_id: "app-a".to_owned(),
@@ -1040,11 +1634,20 @@ mod tests {
             wm_slot: ChannelSlot::new(wm_rx),
             clock_slot: ChannelSlot::new(clock_rx),
             control_slot: ChannelSlot::new(control_rx),
+            notification_hub,
+            notifications: Vec::new(),
+            notification_slot: ChannelSlot::new(notification_rx),
+            session_action_tx,
+            session_action_slot: ChannelSlot::new(session_action_rx),
+            env_session_id: None,
             background: load_background(&ShellConfig::default(), &tokens),
             panel_height: panel_height(&tokens),
             outputs: BTreeMap::new(),
             windows: HashMap::new(),
             launcher_window: None,
+            notification_windows: Vec::new(),
+            session_menu_window: None,
+            session_menu: SessionMenuState::default(),
             clock: DateSnapshot::default(),
             launcher_input_id: iced::widget::Id::unique(),
         }
@@ -1175,25 +1778,25 @@ mod tests {
         let _ = app.update(Message::LauncherQueryChanged("be".to_owned()));
         assert_eq!(app.launcher.results, vec![1]);
         let _ = app.update(Message::LauncherQueryChanged(String::new()));
-        let _ = app.update(Message::LauncherKey {
+        let _ = app.update(Message::KeyPressed {
             window: window::Id::unique(),
-            key: LauncherKey::Next,
+            key: ShellKey::Next,
         });
         assert_eq!(app.launcher.selected, 0, "wrong window must not navigate");
         let launcher_window = app.launcher_window.expect("launcher surface");
-        let _ = app.update(Message::LauncherKey {
+        let _ = app.update(Message::KeyPressed {
             window: launcher_window,
-            key: LauncherKey::Next,
+            key: ShellKey::Next,
         });
         assert_eq!(app.launcher.selected, 1);
-        let _ = app.update(Message::LauncherKey {
+        let _ = app.update(Message::KeyPressed {
             window: launcher_window,
-            key: LauncherKey::Previous,
+            key: ShellKey::Previous,
         });
         assert_eq!(app.launcher.selected, 0);
-        let _ = app.update(Message::LauncherKey {
+        let _ = app.update(Message::KeyPressed {
             window: launcher_window,
-            key: LauncherKey::Escape,
+            key: ShellKey::Escape,
         });
         assert!(!app.launcher.open);
     }
@@ -1287,5 +1890,125 @@ mod tests {
                 .iter()
                 .all(|pixel| pixel[3] == 255)
         );
+    }
+
+    /// REQ: FR-SHELL-010 — notification updates create/remove one primary
+    /// no-focus toast stack surface sized for up to five toasts; click dismissal
+    /// is forwarded to the notification hub.
+    #[test]
+    fn notifications_reconcile_toast_surface() {
+        let mut app = test_app();
+        app.outputs.insert(1, output_snapshot(1, "DP-1", (0, 0)));
+        let tokens = FoxyTheme::default();
+        let first = notification_overlay_settings(&tokens, false, 36, 1, 0);
+        let second = notification_overlay_settings(&tokens, false, 36, 1, 1);
+        assert_eq!(first.layer, Layer::Overlay);
+        assert_eq!(first.keyboard_interactivity, KeyboardInteractivity::None);
+        assert_eq!(
+            first.size,
+            LayerSize::px(NOTIFICATION_WIDTH, TOAST_HEIGHT as u32)
+        );
+        assert!(first.anchor.contains(Anchor::Top | Anchor::Right));
+        assert!(
+            second.margin.unwrap().top > first.margin.unwrap().top,
+            "toast cards stack with separate surface gaps"
+        );
+
+        let notification = |id: u32| NotificationView {
+            id,
+            app_name: "Org.App".to_owned(),
+            app_icon: "icon".to_owned(),
+            summary: format!("Hello {id}"),
+            body: "World".to_owned(),
+        };
+        let _ = app.update(Message::Notifications(vec![
+            notification(1),
+            notification(2),
+        ]));
+        assert_eq!(app.notification_windows.len(), 2);
+        assert_eq!(app.windows.len(), 4);
+        for (_, window) in &app.notification_windows {
+            assert!(matches!(
+                app.windows.get(window),
+                Some(WindowRole::Notifications { output_id: 1, .. })
+            ));
+        }
+        let _ = app.update(Message::DismissNotification(1));
+        let _ = app.update(Message::Notifications(vec![notification(2)]));
+        assert_eq!(app.notification_windows.len(), 1);
+        assert_eq!(app.windows.len(), 3);
+        let _ = app.update(Message::Notifications(Vec::new()));
+        assert!(app.notification_windows.is_empty());
+        assert_eq!(app.windows.len(), 2);
+    }
+
+    /// REQ: FR-SHELL-013 — session menu opens on primary output, requires
+    /// confirmation for Logout/Restart/Shut Down, shows pending notices for
+    /// Lock/Settings placeholders, handles Escape, and turns logind failures
+    /// into visible errors while staying usable.
+    #[test]
+    fn session_menu_state_transitions() {
+        let mut app = test_app();
+        app.outputs.insert(1, output_snapshot(1, "DP-1", (0, 0)));
+        let _ = app.update(Message::SessionMenuRequested);
+        assert!(app.session_menu.open);
+        let menu_window = app.session_menu_window.expect("session menu surface");
+        assert!(matches!(
+            app.windows.get(&menu_window),
+            Some(WindowRole::SessionMenu { output_id: 1 })
+        ));
+
+        let _ = app.update(Message::SessionMenuAction(SessionAction::Logout));
+        assert_eq!(app.session_menu.confirmation, Some(SessionAction::Logout));
+        let _ = app.update(Message::SessionMenuCancel);
+        assert_eq!(app.session_menu.confirmation, None);
+        let _ = app.update(Message::SessionMenuAction(SessionAction::Restart));
+        assert_eq!(app.session_menu.confirmation, Some(SessionAction::Restart));
+        let _ = app.update(Message::SessionMenuCancel);
+        let _ = app.update(Message::SessionMenuAction(SessionAction::Shutdown));
+        assert_eq!(app.session_menu.confirmation, Some(SessionAction::Shutdown));
+        let _ = app.update(Message::SessionMenuCancel);
+
+        let _ = app.update(Message::SessionMenuLock);
+        assert!(app.session_menu.notice.is_some());
+        let _ = app.update(Message::SessionMenuSettings);
+        assert!(app.session_menu.notice.is_some());
+        let _ = app.update(Message::SessionMenuCancel);
+        assert!(app.session_menu.notice.is_none());
+
+        let _ = app.update(Message::SessionMenuConfirm);
+        assert!(
+            app.session_menu.pending.is_none(),
+            "without confirmation no action"
+        );
+
+        let _ = app.update(Message::SessionActionResult(SessionActionResult {
+            action: SessionAction::Suspend,
+            result: Err("denied by polkit".to_owned()),
+        }));
+        assert!(app.session_menu.open);
+        assert!(app.session_menu.pending.is_none());
+        assert!(
+            app.session_menu
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("denied by polkit"))
+        );
+        let _ = app.update(Message::SessionActionResult(SessionActionResult {
+            action: SessionAction::Suspend,
+            result: Ok(()),
+        }));
+        assert!(!app.session_menu.open);
+        assert!(app.session_menu.error.is_none());
+        assert!(app.session_menu_window.is_none());
+
+        let _ = app.update(Message::SessionMenuRequested);
+        let menu_window = app.session_menu_window.expect("session menu surface");
+        let _ = app.update(Message::KeyPressed {
+            window: menu_window,
+            key: ShellKey::Escape,
+        });
+        assert!(!app.session_menu.open);
+        assert!(app.session_menu_window.is_none());
     }
 }
