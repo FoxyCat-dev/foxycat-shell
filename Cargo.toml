@@ -13,10 +13,10 @@ tiny-skia = ["foxycat-ui/tiny-skia"]
 gpu = ["foxycat-ui/wgpu"]
 
 [dependencies]
-foxycat-config = { git = "https://github.com/FoxyCat-dev/foxycat-common", rev = "d1dbe374f2c15d87ccf8e19f2d34c3652573ceb0", package = "foxycat-config" }
-foxycat-ipc = { git = "https://github.com/FoxyCat-dev/foxycat-common", rev = "d1dbe374f2c15d87ccf8e19f2d34c3652573ceb0", package = "foxycat-ipc" }
-foxycat-theme = { git = "https://github.com/FoxyCat-dev/foxycat-common", rev = "d1dbe374f2c15d87ccf8e19f2d34c3652573ceb0", package = "foxycat-theme" }
-foxycat-ui = { git = "https://github.com/FoxyCat-dev/foxycat-common", rev = "d1dbe374f2c15d87ccf8e19f2d34c3652573ceb0", package = "foxycat-ui", default-features = false }
+foxycat-config = { git = "https://github.com/FoxyCat-dev/foxycat-common", rev = "a0a36f7a38e88b4d2f3cf2a25abff4dad2419344", package = "foxycat-config" }
+foxycat-ipc = { git = "https://github.com/FoxyCat-dev/foxycat-common", rev = "a0a36f7a38e88b4d2f3cf2a25abff4dad2419344", package = "foxycat-ipc" }
+foxycat-theme = { git = "https://github.com/FoxyCat-dev/foxycat-common", rev = "a0a36f7a38e88b4d2f3cf2a25abff4dad2419344", package = "foxycat-theme" }
+foxycat-ui = { git = "https://github.com/FoxyCat-dev/foxycat-common", rev = "a0a36f7a38e88b4d2f3cf2a25abff4dad2419344", package = "foxycat-ui", default-features = false }
 futures = "0.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 libc = "0.2"
