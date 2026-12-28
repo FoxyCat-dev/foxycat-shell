@@ -1,0 +1,257 @@
+//! Localizable shell string catalog and locale-aware clock/date text
+//! (`SPEC-SHELL-001` FR-SHELL-016).
+//!
+//! Locale resolution follows `LC_ALL`, then `LC_MESSAGES`, then `LANG`;
+//! values such as `ja_JP.UTF-8` normalize to `ja`, and `C`/`POSIX`/unsupported
+//! values fall back to English. Notification/PAM/client text is displayed
+//! verbatim and is not part of this catalog.
+
+/// Supported shell locales.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Locale {
+    En,
+    Ja,
+}
+
+/// User-visible shell strings for the foundation milestone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShellStrings {
+    pub launcher_placeholder: &'static str,
+    pub no_applications: &'static str,
+    pub launch_failed: &'static str,
+    pub applications: &'static str,
+    pub workspaces: &'static str,
+    pub session_menu_pending: &'static str,
+}
+
+const EN: ShellStrings = ShellStrings {
+    launcher_placeholder: "Search applications\u{2026}",
+    no_applications: "No matching applications",
+    launch_failed: "Could not launch application",
+    applications: "Applications",
+    workspaces: "Workspaces",
+    session_menu_pending: "Session menu is coming in a later milestone",
+};
+
+const JA: ShellStrings = ShellStrings {
+    launcher_placeholder: "アプリケーションを検索\u{2026}",
+    no_applications: "一致するアプリケーションがありません",
+    launch_failed: "アプリケーションを起動できませんでした",
+    applications: "アプリケーション",
+    workspaces: "ワークスペース",
+    session_menu_pending: "セッションメニューは今後のマイルストーンで追加予定です",
+};
+
+impl ShellStrings {
+    pub fn for_locale(locale: Locale) -> Self {
+        match locale {
+            Locale::En => EN,
+            Locale::Ja => JA,
+        }
+    }
+}
+
+/// Normalizes a raw locale environment value to a supported catalog locale.
+pub fn locale_from_env_value(value: &str) -> Locale {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Locale::En;
+    }
+    let language = trimmed
+        .split(['.', '@'])
+        .next()
+        .unwrap_or("")
+        .split(['_', '-'])
+        .next()
+        .unwrap_or("");
+    if language.eq_ignore_ascii_case("ja") {
+        Locale::Ja
+    } else {
+        Locale::En
+    }
+}
+
+/// Resolves the effective locale from environment variables using the
+/// FR-DM-018/FR-SHELL-016 precedence (`LC_ALL` > `LC_MESSAGES` > `LANG`).
+pub fn resolve_locale(env: impl Fn(&str) -> Option<String>) -> Locale {
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Some(value) = env(key)
+            && !value.is_empty()
+        {
+            return locale_from_env_value(&value);
+        }
+    }
+    Locale::En
+}
+
+/// Resolves the effective locale from the current process environment.
+pub fn current_locale() -> Locale {
+    resolve_locale(|key| std::env::var(key).ok())
+}
+
+/// Localized clock and date strings shown in the panel.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DateSnapshot {
+    pub time: String,
+    pub date: String,
+}
+
+/// Formats clock/date text for the effective locale from broken-down local
+/// time components.
+pub fn format_datetime_parts(
+    year: i32,
+    month: u32,
+    day: u32,
+    weekday: u32,
+    hour: u32,
+    minute: u32,
+    locale: Locale,
+) -> DateSnapshot {
+    const EN_MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    const EN_WEEKDAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    const JA_WEEKDAYS: [&str; 7] = [
+        "日曜日",
+        "月曜日",
+        "火曜日",
+        "水曜日",
+        "木曜日",
+        "金曜日",
+        "土曜日",
+    ];
+    let month_index = (month.saturating_sub(1) as usize).min(11);
+    let weekday_index = (weekday as usize).min(6);
+    let time = format!("{hour:02}:{minute:02}");
+    let date = match locale {
+        Locale::En => format!(
+            "{}, {} {}, {}",
+            EN_WEEKDAYS[weekday_index], EN_MONTHS[month_index], day, year
+        ),
+        Locale::Ja => format!(
+            "{}年{}月{}日 {}",
+            year, month, day, JA_WEEKDAYS[weekday_index]
+        ),
+    };
+    DateSnapshot { time, date }
+}
+
+/// Reads the local wall clock and formats it for `locale`.
+pub fn now_datetime(locale: Locale) -> DateSnapshot {
+    let mut time = libc::time_t::default();
+    // SAFETY: `time` is a valid out-pointer for libc::time.
+    unsafe {
+        libc::time(&mut time);
+    }
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+    // SAFETY: `time` and `tm` are valid pointers; localtime_r is reentrant.
+    let result = unsafe { libc::localtime_r(&time, tm.as_mut_ptr()) };
+    if result.is_null() {
+        return DateSnapshot::default();
+    }
+    // SAFETY: localtime_r returned a non-null pointer to initialized `tm`.
+    let tm = unsafe { tm.assume_init() };
+    format_datetime_parts(
+        tm.tm_year + 1900,
+        (tm.tm_mon + 1) as u32,
+        tm.tm_mday as u32,
+        tm.tm_wday as u32,
+        tm.tm_hour as u32,
+        tm.tm_min as u32,
+        locale,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// REQ: FR-SHELL-016 — locale environment precedence and fallback.
+    #[test]
+    fn locale_environment_precedence() {
+        let resolve = |pairs: &[(&str, &str)]| {
+            let owned: Vec<(String, String)> = pairs
+                .iter()
+                .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                .collect();
+            resolve_locale(|key| {
+                owned
+                    .iter()
+                    .find(|(name, _)| name == key)
+                    .map(|(_, value)| value.clone())
+            })
+        };
+        assert_eq!(
+            resolve(&[
+                ("LC_ALL", "ja_JP.UTF-8"),
+                ("LC_MESSAGES", "en_US.UTF-8"),
+                ("LANG", "C"),
+            ]),
+            Locale::Ja
+        );
+        assert_eq!(
+            resolve(&[("LC_MESSAGES", "ja_JP.UTF-8"), ("LANG", "C")]),
+            Locale::Ja
+        );
+        assert_eq!(resolve(&[("LANG", "ja_JP.UTF-8")]), Locale::Ja);
+        assert_eq!(resolve(&[("LANG", "C")]), Locale::En);
+        assert_eq!(resolve(&[("LANG", "POSIX")]), Locale::En);
+        assert_eq!(resolve(&[("LANG", "fr_FR.UTF-8")]), Locale::En);
+        assert_eq!(resolve(&[]), Locale::En);
+        assert_eq!(locale_from_env_value("JA_jp.UTF-8@euro"), Locale::Ja);
+    }
+
+    /// REQ: FR-SHELL-016 — English and Japanese catalogs are complete and
+    /// distinct.
+    #[test]
+    fn catalogs_cover_required_strings() {
+        let en = ShellStrings::for_locale(Locale::En);
+        let ja = ShellStrings::for_locale(Locale::Ja);
+        for strings in [en, ja] {
+            for value in [
+                strings.launcher_placeholder,
+                strings.no_applications,
+                strings.launch_failed,
+                strings.applications,
+                strings.workspaces,
+                strings.session_menu_pending,
+            ] {
+                assert!(!value.is_empty());
+            }
+        }
+        assert_ne!(en.launcher_placeholder, ja.launcher_placeholder);
+        assert_ne!(en.no_applications, ja.no_applications);
+        assert_ne!(en.launch_failed, ja.launch_failed);
+    }
+
+    /// REQ: FR-SHELL-016 — localized clock/date formatting.
+    #[test]
+    fn date_time_is_formatted_per_locale() {
+        let en = format_datetime_parts(2026, 12, 28, 1, 9, 5, Locale::En);
+        assert_eq!(en.time, "09:05");
+        assert_eq!(en.date, "Monday, December 28, 2026");
+        let ja = format_datetime_parts(2026, 12, 28, 1, 21, 30, Locale::Ja);
+        assert_eq!(ja.time, "21:30");
+        assert_eq!(ja.date, "2026年12月28日 月曜日");
+        assert!(!now_datetime(Locale::En).time.is_empty());
+    }
+}

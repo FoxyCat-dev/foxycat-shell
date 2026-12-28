@@ -1,0 +1,219 @@
+//! `shell.toml` schema, defaults and validation (`SPEC-SHELL-001`
+//! FR-SHELL-015, `SPEC-CFG-001`).
+//!
+//! Configuration loads through `foxycat-config`: built-in defaults, then
+//! `/etc/foxycat/shell.toml`, then `$XDG_CONFIG_HOME/foxycat/shell.toml`.
+//! Errors fall back to built-in defaults with diagnostics; a missing or
+//! unreadable background image emits a warning and renders the default
+//! FoxyCat background.
+
+use std::path::PathBuf;
+
+use foxycat_config::{
+    Component, ConfigSchema, Constraint, LoadOptions, Loaded, load, load_and_log,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShellConfig {
+    pub background: BackgroundConfig,
+    pub panel: PanelConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackgroundConfig {
+    /// Optional absolute wallpaper image path.
+    pub image: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PanelConfig {
+    /// `"top"` (default) or `"bottom"`.
+    pub position: String,
+}
+
+impl Default for PanelConfig {
+    fn default() -> Self {
+        Self {
+            position: "top".to_owned(),
+        }
+    }
+}
+
+impl PanelConfig {
+    pub fn is_bottom(&self) -> bool {
+        self.position == "bottom"
+    }
+}
+
+impl ConfigSchema for ShellConfig {
+    const COMPONENT: Component = Component::Shell;
+
+    fn validate(&self) -> Vec<Constraint> {
+        let mut issues = Vec::new();
+        if self.panel.position != "top" && self.panel.position != "bottom" {
+            issues.push(Constraint::error(
+                "panel.position",
+                "must be \"top\" or \"bottom\"",
+            ));
+        }
+        if let Some(image) = &self.background.image {
+            if !image.is_absolute() {
+                issues.push(Constraint::error(
+                    "background.image",
+                    "must be an absolute path",
+                ));
+            } else if image::image_dimensions(image).is_err() {
+                issues.push(Constraint::warning(
+                    "background.image",
+                    "background image is missing, unreadable or not a supported image; using the default background",
+                ));
+            }
+        }
+        issues
+    }
+}
+
+/// Loads `shell.toml` from system and user layers and logs diagnostics.
+pub fn load_shell_config() -> ShellConfig {
+    let options = LoadOptions::for_schema::<ShellConfig>();
+    load_and_log(&options).config
+}
+
+/// Loads configuration without logging, for tests and explicit callers.
+pub fn load_shell_config_from(options: &LoadOptions) -> Loaded<ShellConfig> {
+    load::<ShellConfig>(options)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use foxycat_config::Severity;
+    use std::fs;
+    use std::path::Path;
+
+    fn options(root: &Path) -> LoadOptions {
+        LoadOptions::new(Component::Shell)
+            .with_system_dir(root.join("etc"))
+            .with_xdg_config_home(root.join("config"))
+    }
+
+    fn write(path: &Path, content: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn write_png(path: &Path) {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[255, 138, 31, 255]).unwrap();
+        }
+        write(path, "");
+        fs::write(path, bytes).unwrap();
+    }
+
+    /// REQ: FR-SHELL-015 — missing config yields top panel and default
+    /// background with no diagnostics.
+    #[test]
+    fn defaults_are_stable() {
+        let dir = tempfile::tempdir().unwrap();
+        let loaded = load_shell_config_from(&options(dir.path()));
+        assert_eq!(loaded.config, ShellConfig::default());
+        assert_eq!(loaded.config.panel.position, "top");
+        assert!(!loaded.config.panel.is_bottom());
+        assert_eq!(loaded.config.background.image, None);
+        assert!(!loaded.has_errors());
+        assert!(loaded.diagnostics.is_empty());
+    }
+
+    /// REQ: FR-SHELL-015 — system values merge with user overrides, bottom
+    /// position and absolute background load, and unknown keys warn.
+    #[test]
+    fn layers_merge_and_valid_values_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let image = root.join("wall.png");
+        write_png(&image);
+        write(
+            &root.join("etc/shell.toml"),
+            &format!(
+                "[background]\nimage = \"{}\"\n[panel]\nposition = \"bottom\"\n",
+                image.display()
+            ),
+        );
+        write(
+            &root.join("config/foxycat/shell.toml"),
+            "[panel]\nposition = \"top\"\nmystery = 1\n",
+        );
+        let loaded = load_shell_config_from(&options(root));
+        assert!(!loaded.has_errors());
+        assert_eq!(
+            loaded.config.background.image.as_deref(),
+            Some(image.as_path())
+        );
+        assert_eq!(loaded.config.panel.position, "top");
+        assert_eq!(loaded.warnings().count(), 1);
+    }
+
+    /// REQ: FR-SHELL-015 — invalid panel positions and relative background
+    /// paths are configuration errors that fall back to built-in defaults.
+    #[test]
+    fn rejects_invalid_values_and_falls_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            &root.join("etc/shell.toml"),
+            "[panel]\nposition = \"left\"\n",
+        );
+        let loaded = load_shell_config_from(&options(root));
+        assert!(loaded.used_defaults);
+        assert_eq!(loaded.config, ShellConfig::default());
+        assert!(loaded.errors().any(|diagnostic| {
+            diagnostic.severity == Severity::Error
+                && diagnostic.key_path.as_deref() == Some("panel.position")
+        }));
+
+        fs::remove_file(root.join("etc/shell.toml")).unwrap();
+        write(
+            &root.join("etc/shell.toml"),
+            "[background]\nimage = \"relative.png\"\n",
+        );
+        let loaded = load_shell_config_from(&options(root));
+        assert!(loaded.used_defaults);
+        assert_eq!(loaded.config.background.image, None);
+        assert!(loaded.errors().any(|diagnostic| {
+            diagnostic.severity == Severity::Error
+                && diagnostic.key_path.as_deref() == Some("background.image")
+        }));
+    }
+
+    /// REQ: FR-SHELL-003, FR-SHELL-015 — a missing/invalid background file
+    /// warns while keeping other valid config.
+    #[test]
+    fn missing_background_warns() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            &root.join("etc/shell.toml"),
+            "[background]\nimage = \"/does/not/exist/wall.png\"\n[panel]\nposition = \"bottom\"\n",
+        );
+        let loaded = load_shell_config_from(&options(root));
+        assert!(!loaded.has_errors());
+        assert_eq!(loaded.config.panel.position, "bottom");
+        assert_eq!(
+            loaded.config.background.image.as_deref(),
+            Some(Path::new("/does/not/exist/wall.png"))
+        );
+        assert!(loaded.warnings().any(|diagnostic| {
+            diagnostic.key_path.as_deref() == Some("background.image")
+                && diagnostic.severity == Severity::Warning
+        }));
+    }
+}
