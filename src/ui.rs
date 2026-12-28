@@ -58,7 +58,6 @@ use crate::settings::{
 use crate::wm_ipc::{ShellState, WmIpcCommand, WmIpcEvent, spawn_wm_client_from_env};
 
 const MAX_TITLE_CHARS: usize = 48;
-const PANEL_FLOAT_MARGIN: f32 = 4.0;
 const PANEL_MIN_THICKNESS: f32 = 40.0;
 const TOAST_HEIGHT: f32 = 88.0;
 const NOTIFICATION_WIDTH: u32 = 380;
@@ -472,66 +471,30 @@ fn load_background(config: &ShellConfig, tokens: &FoxyTheme) -> image_widget::Ha
     )
 }
 
-/// Occupied panel extent in logical pixels: a floating BreezeDark-style panel
-/// thickness plus the wallpaper gap around it. Layer surfaces and overlays use
-/// this value as the reserved/exclusive area from the configured screen edge.
+/// Panel thickness in logical pixels (BreezeDark-style 40px panel). Anchored
+/// flush to the configured screen edge with exclusive zone equal to panel height.
 pub fn panel_height(tokens: &FoxyTheme) -> u32 {
     let thickness = (tokens.typography.font_size_body
         + tokens.typography.font_size_small
         + tokens.spacing.small * 2.0)
         .ceil()
         .max(PANEL_MIN_THICKNESS);
-    (thickness + PANEL_FLOAT_MARGIN).ceil() as u32
+    thickness.ceil() as u32
 }
 
-/// Floating panel layer surface: anchored to the configured edge with a small
-/// gap from the screen edges and rounded corners drawn by the panel view. The
-/// exclusive zone equals the total occupied panel height.
-fn panel_layer_settings(
-    edge: surfaces::VerticalEdge,
-    height: u32,
-    output: OutputOption,
-) -> NewLayerShellSettings {
-    let margin = PANEL_FLOAT_MARGIN.ceil() as i32;
-    let thickness = height.saturating_sub(margin as u32).max(1);
-    let edge_margin = match edge {
-        surfaces::VerticalEdge::Top => Margin {
-            top: margin,
-            right: margin,
-            bottom: 0,
-            left: margin,
-        },
-        surfaces::VerticalEdge::Bottom => Margin {
-            top: 0,
-            right: margin,
-            bottom: margin,
-            left: margin,
-        },
-    };
-    NewLayerShellSettings {
-        size: LayerSize::fill_width(thickness),
-        layer: Layer::Top,
-        anchor: Anchor::Left | Anchor::Right | edge.anchor(),
-        exclusive_zone: Some(height as i32),
-        margin: Some(edge_margin),
-        keyboard_interactivity: KeyboardInteractivity::None,
-        output_option: output,
-        ..Default::default()
-    }
-}
-
-/// Floating panel surface: rounded, borderless, slightly translucent dark
-/// surface like Plasma's BreezeDark panel.
+/// Full-width flush panel surface: borderless, slightly translucent dark
+/// surface like Plasma's non-floating BreezeDark panel. Square edges keep the
+/// bar attached to the screen edge.
 fn panel_background(tokens: &FoxyTheme) -> iced::widget::container::Style {
     let surface = tokens.colors.surface;
-    let background = TokenColor::new(surface.r, surface.g, surface.b, 0xF0);
+    let background = TokenColor::new(surface.r, surface.g, surface.b, 0xF2);
     iced::widget::container::Style {
         text_color: Some(style::to_iced_color(tokens.colors.text)),
         background: Some(Background::Color(style::to_iced_color(background))),
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
-            radius: tokens.radii.medium.into(),
+            radius: 0.0.into(),
         },
         ..Default::default()
     }
@@ -722,17 +685,30 @@ fn session_menu_button(
     .width(Length::Fill);
     button(content)
         .on_press(message)
-        .padding([spacing.xs, spacing.small])
+        .padding([5.0, 8.0])
         .width(Length::Fill)
-        .style(move |_, status| style::secondary_button(&style_tokens, status))
+        .style(move |_, status| style::toggle_button(&style_tokens, false, status))
         .into()
 }
 
-fn info_banner<'a>(
-    tokens: &FoxyTheme,
-    message: String,
-    color: foxycat_ui::theme::Color,
-) -> Element<'a, Message> {
+fn flat_banner_style(tokens: &FoxyTheme, color: TokenColor) -> iced::widget::container::Style {
+    iced::widget::container::Style {
+        text_color: Some(style::to_iced_color(tokens.colors.text)),
+        background: Some(Background::Color(style::to_iced_color(style::mix(
+            tokens.colors.surface,
+            color,
+            0.16,
+        )))),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: tokens.radii.small.into(),
+        },
+        ..Default::default()
+    }
+}
+
+fn info_banner<'a>(tokens: &FoxyTheme, message: String, color: TokenColor) -> Element<'a, Message> {
     let style_tokens = tokens.clone();
     let text_size = tokens.typography.font_size_small;
     container(
@@ -740,30 +716,18 @@ fn info_banner<'a>(
             .size(text_size)
             .style(move |_| style::colored_text_style(color)),
     )
-    .padding(style_tokens.spacing.xs)
+    .padding([6.0, 8.0])
     .width(Length::Fill)
-    .style(move |_| iced::widget::container::Style {
-        background: Some(Background::Color(style::to_iced_color(style::mix(
-            style_tokens.colors.surface,
-            color,
-            0.18,
-        )))),
-        border: Border {
-            color: style::to_iced_color(style::mix(style_tokens.colors.border, color, 0.4)),
-            width: 1.0,
-            radius: style_tokens.radii.small.into(),
-        },
-        ..Default::default()
-    })
+    .style(move |_| flat_banner_style(&style_tokens, color))
     .into()
 }
 
 fn settings_section_heading<'a>(tokens: &FoxyTheme, label: &'static str) -> Element<'a, Message> {
-    let color = tokens.colors.primary;
+    let tokens = tokens.clone();
     let size = tokens.typography.font_size_body;
     text(label)
         .size(size)
-        .style(move |_| style::colored_text_style(color))
+        .style(move |_| style::text_style(&tokens))
         .into()
 }
 
@@ -783,12 +747,11 @@ fn settings_text_input<'a>(
     on_input: fn(String) -> Message,
 ) -> Element<'a, Message> {
     let input_tokens = tokens.clone();
-    let padding = tokens.spacing.small;
     let size = tokens.typography.font_size_body;
     text_input(placeholder, value)
         .on_input(on_input)
         .on_submit(Message::SettingsSave)
-        .padding(padding)
+        .padding([6.0, 8.0])
         .size(size)
         .width(Length::Fill)
         .style(move |_, status| style::text_input(&input_tokens, status))
@@ -835,7 +798,6 @@ fn settings_keybinding_row<'a>(
         .width(Length::Fixed(SETTINGS_LABEL_WIDTH))
         .style(move |_| style::colored_text_style(label_color));
     let input_tokens = tokens.clone();
-    let padding = tokens.spacing.small;
     let size = tokens.typography.font_size_body;
     let input = text_input(placeholder, chord)
         .on_input(move |value| Message::SettingsKeybindingChanged {
@@ -843,7 +805,7 @@ fn settings_keybinding_row<'a>(
             chord: value,
         })
         .on_submit(Message::SettingsSave)
-        .padding(padding)
+        .padding([6.0, 8.0])
         .size(size)
         .width(Length::Fill)
         .style(move |_, status| style::text_input(&input_tokens, status));
@@ -1833,7 +1795,7 @@ impl ShellApp {
                     } else {
                         surfaces::VerticalEdge::Top
                     };
-                    let settings = panel_layer_settings(
+                    let settings = surfaces::panel_layer(
                         edge,
                         self.panel_height,
                         OutputOption::GlobalName(output_id),
@@ -1956,11 +1918,11 @@ impl ShellApp {
         let errors = &self.settings.errors;
 
         let mut sections: Vec<Element<'_, Message>> = Vec::new();
-        let title_color = tokens.colors.primary;
+        let title_tokens = tokens.clone();
         sections.push(
             text(strings.settings_title)
                 .size(size_title)
-                .style(move |_| style::colored_text_style(title_color))
+                .style(move |_| style::text_style(&title_tokens))
                 .into(),
         );
         if let Some(error) = &self.settings.save_error {
@@ -1997,26 +1959,14 @@ impl ShellApp {
         let bottom_tokens = tokens.clone();
         let top_button = button(text(strings.settings_panel_top).size(size_body))
             .on_press(Message::SettingsPanelPosition("top".to_owned()))
-            .padding([gap_small, gap_medium])
+            .padding([6.0, 12.0])
             .width(Length::Fill)
-            .style(move |_, status| {
-                if top_selected {
-                    style::primary_button(&top_tokens, status)
-                } else {
-                    style::secondary_button(&top_tokens, status)
-                }
-            });
+            .style(move |_, status| style::toggle_button(&top_tokens, top_selected, status));
         let bottom_button = button(text(strings.settings_panel_bottom).size(size_body))
             .on_press(Message::SettingsPanelPosition("bottom".to_owned()))
-            .padding([gap_small, gap_medium])
+            .padding([6.0, 12.0])
             .width(Length::Fill)
-            .style(move |_, status| {
-                if bottom_selected {
-                    style::primary_button(&bottom_tokens, status)
-                } else {
-                    style::secondary_button(&bottom_tokens, status)
-                }
-            });
+            .style(move |_, status| style::toggle_button(&bottom_tokens, bottom_selected, status));
         let mut panel_items: Vec<Element<'_, Message>> = vec![
             row![top_button, bottom_button]
                 .spacing(gap_small)
@@ -2127,11 +2077,11 @@ impl ShellApp {
             Space::new().width(Length::Fill),
             button(text(strings.settings_cancel).size(size_body))
                 .on_press(Message::SettingsCancel)
-                .padding([gap_small, gap_medium])
+                .padding([6.0, 12.0])
                 .style(move |_, status| style::secondary_button(&cancel_tokens, status)),
             button(text(strings.settings_save).size(size_body))
                 .on_press(Message::SettingsSave)
-                .padding([gap_small, gap_medium])
+                .padding([6.0, 12.0])
                 .style(move |_, status| style::primary_button(&save_tokens, status)),
         ]
         .spacing(gap_small)
@@ -2168,11 +2118,11 @@ impl ShellApp {
         let size_small = tokens.typography.font_size_small;
 
         let mut items: Vec<Element<'_, Message>> = Vec::new();
-        let primary = tokens.colors.primary;
+        let title_tokens = tokens.clone();
         items.push(
             text("FoxyCat")
                 .size(tokens.typography.font_size_title)
-                .style(move |_| style::colored_text_style(primary))
+                .style(move |_| style::text_style(&title_tokens))
                 .into(),
         );
         let clock_tokens = tokens.clone();
@@ -2217,7 +2167,7 @@ impl ShellApp {
                     text_input(strings.lock_password_placeholder, &self.lock.input)
                         .id(self.lock_input_id.clone())
                         .secure(prompt.is_secret())
-                        .padding(spacing.small)
+                        .padding([6.0, 8.0])
                         .width(Length::Fill)
                         .style(move |_, status| style::text_input(&input_tokens, status))
                         .on_input(|value| Message::LockInputChanged(SecretText(value)))
@@ -2228,7 +2178,7 @@ impl ShellApp {
                 items.push(
                     button(text(strings.lock_unlock).size(size_body))
                         .on_press(Message::LockSubmit)
-                        .padding([spacing.small, spacing.medium])
+                        .padding([6.0, 12.0])
                         .width(Length::Fill)
                         .style(move |_, status| style::primary_button(&button_tokens, status))
                         .into(),
@@ -2249,7 +2199,7 @@ impl ShellApp {
                 items.push(
                     button(text(strings.lock_continue).size(size_body))
                         .on_press(Message::LockSubmit)
-                        .padding([spacing.small, spacing.medium])
+                        .padding([6.0, 12.0])
                         .width(Length::Fill)
                         .style(move |_, status| style::primary_button(&button_tokens, status))
                         .into(),
@@ -2387,7 +2337,7 @@ impl ShellApp {
             .id(self.launcher_input_id.clone())
             .on_input(Message::LauncherQueryChanged)
             .on_submit(Message::LauncherSubmit)
-            .padding(spacing.small)
+            .padding([6.0, 8.0])
             .width(Length::Fill)
             .style(move |_, status| style::text_input(&input_tokens, status));
 
@@ -2411,31 +2361,16 @@ impl ShellApp {
         );
         if let Some(error) = &self.launcher.error {
             let error_color = tokens.colors.error;
+            let banner_tokens = tokens.clone();
             items.push(
                 container(
                     text(error.clone())
                         .size(size_small)
                         .style(move |_| style::colored_text_style(error_color)),
                 )
-                .padding(spacing.xs)
+                .padding([6.0, 8.0])
                 .width(Length::Fill)
-                .style(move |_| iced::widget::container::Style {
-                    background: Some(Background::Color(style::to_iced_color(style::mix(
-                        tokens.colors.surface,
-                        error_color,
-                        0.18,
-                    )))),
-                    border: Border {
-                        color: style::to_iced_color(style::mix(
-                            tokens.colors.border,
-                            error_color,
-                            0.4,
-                        )),
-                        width: 1.0,
-                        radius: tokens.radii.small.into(),
-                    },
-                    ..Default::default()
-                })
+                .style(move |_| flat_banner_style(&banner_tokens, error_color))
                 .into(),
             );
         }
@@ -2462,16 +2397,8 @@ impl ShellApp {
                 let icon = image_widget(application_icon(app, tokens))
                     .width(24)
                     .height(24);
-                let text_color = if selected {
-                    tokens.colors.on_primary
-                } else {
-                    tokens.colors.text
-                };
-                let comment_color = if selected {
-                    tokens.colors.on_primary
-                } else {
-                    tokens.colors.text_muted
-                };
+                let text_color = tokens.colors.text;
+                let comment_color = tokens.colors.text_muted;
                 let mut labels: Vec<Element<'_, Message>> = vec![
                     text(app.name.clone())
                         .size(size_body)
@@ -2493,15 +2420,9 @@ impl ShellApp {
                 rows.push(
                     button(content)
                         .on_press(Message::LauncherResult(position))
-                        .padding(spacing.small)
+                        .padding([6.0, 8.0])
                         .width(Length::Fill)
-                        .style(move |_, status| {
-                            if selected {
-                                style::primary_button(&row_tokens, status)
-                            } else {
-                                style::secondary_button(&row_tokens, status)
-                            }
-                        })
+                        .style(move |_, status| style::toggle_button(&row_tokens, selected, status))
                         .into(),
                 );
             }
@@ -2524,13 +2445,24 @@ impl ShellApp {
             .center_y(Length::Fill);
 
         let scrim_tokens = tokens.clone();
-        let scrim = mouse_area(
+        // tiny-skia/softbuffer uses opaque XRGB buffers, so a bare alpha scrim
+        // renders black. Lay the current wallpaper underneath and dim it with
+        // the scrim color to approximate a translucent Plasma backdrop.
+        let scrim_backdrop = stack([
+            image_widget(self.background.clone())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .content_fit(ContentFit::Cover)
+                .into(),
             container(Space::new().width(Length::Fill).height(Length::Fill))
                 .width(Length::Fill)
                 .height(Length::Fill)
-                .style(move |_| style::background(&scrim_tokens)),
-        )
-        .on_press(Message::CloseLauncher);
+                .style(move |_| style::scrim(&scrim_tokens))
+                .into(),
+        ])
+        .width(Length::Fill)
+        .height(Length::Fill);
+        let scrim = mouse_area(scrim_backdrop).on_press(Message::CloseLauncher);
 
         stack([scrim.into(), card_layer.into()])
             .width(Length::Fill)
@@ -2622,12 +2554,12 @@ impl ShellApp {
             let confirm_tokens = tokens.clone();
             let cancel = button(text(strings.session_cancel).size(size_body))
                 .on_press(Message::SessionMenuCancel)
-                .padding([spacing.xs, spacing.small])
+                .padding([6.0, 10.0])
                 .width(Length::Fill)
                 .style(move |_, status| style::secondary_button(&cancel_tokens, status));
             let confirm = button(text(strings.session_confirm).size(size_body))
                 .on_press(Message::SessionMenuConfirm)
-                .padding([spacing.xs, spacing.small])
+                .padding([6.0, 10.0])
                 .width(Length::Fill)
                 .style(move |_, status| style::primary_button(&confirm_tokens, status));
             children.push(
@@ -3112,30 +3044,16 @@ mod tests {
         assert_eq!(truncate_title("abcdefghij", 5), "abcd\u{2026}");
         let tokens = FoxyTheme::default();
         let height = panel_height(&tokens);
-        assert!(height >= 44);
-        let margin = PANEL_FLOAT_MARGIN as u32;
+        assert!(height >= 40);
         for edge in [surfaces::VerticalEdge::Top, surfaces::VerticalEdge::Bottom] {
             let panel =
-                panel_layer_settings(edge, height, OutputOption::OutputName("DP-1".to_owned()));
+                surfaces::panel_layer(edge, height, OutputOption::OutputName("DP-1".to_owned()));
             assert_eq!(panel.layer, Layer::Top);
             assert_eq!(panel.exclusive_zone, Some(height as i32));
             assert_eq!(panel.keyboard_interactivity, KeyboardInteractivity::None);
+            assert_eq!(panel.margin, None);
             assert!(panel.anchor.contains(Anchor::Left));
             assert!(panel.anchor.contains(Anchor::Right));
-            assert_eq!(panel.size, LayerSize::fill_width(height - margin));
-            let panel_margin = panel.margin.expect("floating panel margin");
-            assert_eq!(panel_margin.left, margin as i32);
-            assert_eq!(panel_margin.right, margin as i32);
-            match edge {
-                surfaces::VerticalEdge::Top => {
-                    assert_eq!(panel_margin.top, margin as i32);
-                    assert_eq!(panel_margin.bottom, 0);
-                }
-                surfaces::VerticalEdge::Bottom => {
-                    assert_eq!(panel_margin.top, 0);
-                    assert_eq!(panel_margin.bottom, margin as i32);
-                }
-            }
         }
         assert_eq!(
             surfaces::background_layer(OutputOption::LastOutput).layer,
