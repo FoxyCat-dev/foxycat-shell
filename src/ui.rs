@@ -21,7 +21,7 @@ use foxycat_ui::iced::keyboard::{Event as KeyboardEvent, Key, key::Named};
 use foxycat_ui::iced::widget::operation;
 use foxycat_ui::iced::widget::{
     Space, button, column, container, image as image_widget, mouse_area, row, scrollable, stack,
-    text, text_input,
+    text,
 };
 use foxycat_ui::iced::{
     self, Alignment, Background, Border, Color, ContentFit, Element, Length, Subscription, Task,
@@ -35,7 +35,7 @@ use foxycat_ui::shell::{
     StartMode, channel, daemon,
 };
 use foxycat_ui::theme::{Color as TokenColor, Theme as FoxyTheme};
-use foxycat_ui::{icons, style, surfaces};
+use foxycat_ui::{components, icons, style, surfaces};
 use tracing::{debug, info, warn};
 
 use crate::config::{ShellConfig, load_shell_config, load_shell_config_from_dirs};
@@ -667,68 +667,28 @@ fn session_action_confirm(strings: &ShellStrings, action: SessionAction) -> &'st
     }
 }
 
-fn session_menu_button(
-    tokens: &FoxyTheme,
+fn session_menu_button<'a>(
+    tokens: &'a FoxyTheme,
     icon_handle: image_widget::Handle,
     label: String,
     message: Message,
-) -> Element<'static, Message> {
-    let style_tokens = tokens.clone();
-    let spacing = &tokens.spacing;
-    let size = tokens.typography.font_size_body;
-    let content = row![
-        image_widget(icon_handle).width(18).height(18),
-        text(label).size(size),
-    ]
-    .spacing(spacing.small)
-    .align_y(Alignment::Center)
-    .width(Length::Fill);
-    button(content)
-        .on_press(message)
-        .padding([5.0, 8.0])
-        .width(Length::Fill)
-        .style(move |_, status| style::toggle_button(&style_tokens, false, status))
-        .into()
+) -> Element<'a, Message> {
+    components::icon_menu_row(tokens, icon_handle, 18.0, label, None, false, message).into()
 }
 
-fn flat_banner_style(tokens: &FoxyTheme, color: TokenColor) -> iced::widget::container::Style {
-    iced::widget::container::Style {
-        text_color: Some(style::to_iced_color(tokens.colors.text)),
-        background: Some(Background::Color(style::to_iced_color(style::mix(
-            tokens.colors.surface,
-            color,
-            0.16,
-        )))),
-        border: Border {
-            color: Color::TRANSPARENT,
-            width: 0.0,
-            radius: tokens.radii.small.into(),
-        },
-        ..Default::default()
-    }
+fn info_banner<'a>(
+    tokens: &'a FoxyTheme,
+    message: String,
+    color: TokenColor,
+) -> Element<'a, Message> {
+    components::banner(tokens, message, color).into()
 }
 
-fn info_banner<'a>(tokens: &FoxyTheme, message: String, color: TokenColor) -> Element<'a, Message> {
-    let style_tokens = tokens.clone();
-    let text_size = tokens.typography.font_size_small;
-    container(
-        text(message)
-            .size(text_size)
-            .style(move |_| style::colored_text_style(color)),
-    )
-    .padding([6.0, 8.0])
-    .width(Length::Fill)
-    .style(move |_| flat_banner_style(&style_tokens, color))
-    .into()
-}
-
-fn settings_section_heading<'a>(tokens: &FoxyTheme, label: &'static str) -> Element<'a, Message> {
-    let tokens = tokens.clone();
-    let size = tokens.typography.font_size_body;
-    text(label)
-        .size(size)
-        .style(move |_| style::text_style(&tokens))
-        .into()
+fn settings_section_heading<'a>(
+    tokens: &'a FoxyTheme,
+    label: &'static str,
+) -> Element<'a, Message> {
+    components::section_heading(tokens, label)
 }
 
 fn settings_error_text<'a>(tokens: &FoxyTheme, message: String) -> Element<'a, Message> {
@@ -741,50 +701,35 @@ fn settings_error_text<'a>(tokens: &FoxyTheme, message: String) -> Element<'a, M
 }
 
 fn settings_text_input<'a>(
-    tokens: &FoxyTheme,
+    tokens: &'a FoxyTheme,
     placeholder: &'a str,
     value: &'a str,
     on_input: fn(String) -> Message,
 ) -> Element<'a, Message> {
-    let input_tokens = tokens.clone();
-    let size = tokens.typography.font_size_body;
-    text_input(placeholder, value)
+    components::text_input(tokens, placeholder, value)
         .on_input(on_input)
         .on_submit(Message::SettingsSave)
-        .padding([6.0, 8.0])
-        .size(size)
-        .width(Length::Fill)
-        .style(move |_, status| style::text_input(&input_tokens, status))
         .into()
 }
 
 fn settings_field<'a>(
-    tokens: &FoxyTheme,
+    tokens: &'a FoxyTheme,
     label: &'static str,
     placeholder: &'a str,
     value: &'a str,
     on_input: fn(String) -> Message,
     error: Option<String>,
 ) -> Element<'a, Message> {
-    let label_color = tokens.colors.text_muted;
-    let label_size = tokens.typography.font_size_small;
-    let gap = tokens.spacing.xs;
-    let mut items: Vec<Element<'a, Message>> = Vec::new();
-    items.push(
-        text(label)
-            .size(label_size)
-            .style(move |_| style::colored_text_style(label_color))
-            .into(),
-    );
-    items.push(settings_text_input(tokens, placeholder, value, on_input));
-    if let Some(error) = error {
-        items.push(settings_error_text(tokens, error));
-    }
-    column(items).spacing(gap).width(Length::Fill).into()
+    components::form_field(
+        tokens,
+        label,
+        settings_text_input(tokens, placeholder, value, on_input),
+        error,
+    )
 }
 
 fn settings_keybinding_row<'a>(
-    tokens: &FoxyTheme,
+    tokens: &'a FoxyTheme,
     label: &'static str,
     action: &'static str,
     chord: &'a str,
@@ -797,18 +742,12 @@ fn settings_keybinding_row<'a>(
         .size(label_size)
         .width(Length::Fixed(SETTINGS_LABEL_WIDTH))
         .style(move |_| style::colored_text_style(label_color));
-    let input_tokens = tokens.clone();
-    let size = tokens.typography.font_size_body;
-    let input = text_input(placeholder, chord)
+    let input = components::text_input(tokens, placeholder, chord)
         .on_input(move |value| Message::SettingsKeybindingChanged {
             action: action.to_owned(),
             chord: value,
         })
-        .on_submit(Message::SettingsSave)
-        .padding([6.0, 8.0])
-        .size(size)
-        .width(Length::Fill)
-        .style(move |_, status| style::text_input(&input_tokens, status));
+        .on_submit(Message::SettingsSave);
     let mut right: Vec<Element<'a, Message>> = vec![input.into()];
     if let Some(error) = error {
         right.push(settings_error_text(tokens, error));
@@ -1955,18 +1894,20 @@ impl ShellApp {
         );
         let top_selected = form.panel_position == "top";
         let bottom_selected = form.panel_position == "bottom";
-        let top_tokens = tokens.clone();
-        let bottom_tokens = tokens.clone();
-        let top_button = button(text(strings.settings_panel_top).size(size_body))
-            .on_press(Message::SettingsPanelPosition("top".to_owned()))
-            .padding([6.0, 12.0])
-            .width(Length::Fill)
-            .style(move |_, status| style::toggle_button(&top_tokens, top_selected, status));
-        let bottom_button = button(text(strings.settings_panel_bottom).size(size_body))
-            .on_press(Message::SettingsPanelPosition("bottom".to_owned()))
-            .padding([6.0, 12.0])
-            .width(Length::Fill)
-            .style(move |_, status| style::toggle_button(&bottom_tokens, bottom_selected, status));
+        let top_button = components::toggle_button(
+            tokens,
+            strings.settings_panel_top,
+            Message::SettingsPanelPosition("top".to_owned()),
+            top_selected,
+        )
+        .width(Length::Fill);
+        let bottom_button = components::toggle_button(
+            tokens,
+            strings.settings_panel_bottom,
+            Message::SettingsPanelPosition("bottom".to_owned()),
+            bottom_selected,
+        )
+        .width(Length::Fill);
         let mut panel_items: Vec<Element<'_, Message>> = vec![
             row![top_button, bottom_button]
                 .spacing(gap_small)
@@ -2071,18 +2012,10 @@ impl ShellApp {
                 .into(),
         );
 
-        let cancel_tokens = tokens.clone();
-        let save_tokens = tokens.clone();
         let footer = row![
             Space::new().width(Length::Fill),
-            button(text(strings.settings_cancel).size(size_body))
-                .on_press(Message::SettingsCancel)
-                .padding([6.0, 12.0])
-                .style(move |_, status| style::secondary_button(&cancel_tokens, status)),
-            button(text(strings.settings_save).size(size_body))
-                .on_press(Message::SettingsSave)
-                .padding([6.0, 12.0])
-                .style(move |_, status| style::primary_button(&save_tokens, status)),
+            components::secondary_button(tokens, strings.settings_cancel, Message::SettingsCancel),
+            components::primary_button(tokens, strings.settings_save, Message::SettingsSave),
         ]
         .spacing(gap_small)
         .align_y(Alignment::Center)
@@ -2162,25 +2095,21 @@ impl ShellApp {
         } else if let Some(prompt) = &self.lock.prompt {
             if prompt.requires_input() {
                 items.push(text(prompt.message().to_owned()).size(size_body).into());
-                let input_tokens = tokens.clone();
                 items.push(
-                    text_input(strings.lock_password_placeholder, &self.lock.input)
-                        .id(self.lock_input_id.clone())
-                        .secure(prompt.is_secret())
-                        .padding([6.0, 8.0])
-                        .width(Length::Fill)
-                        .style(move |_, status| style::text_input(&input_tokens, status))
-                        .on_input(|value| Message::LockInputChanged(SecretText(value)))
-                        .on_submit(Message::LockSubmit)
-                        .into(),
+                    components::text_input(
+                        tokens,
+                        strings.lock_password_placeholder,
+                        &self.lock.input,
+                    )
+                    .id(self.lock_input_id.clone())
+                    .secure(prompt.is_secret())
+                    .on_input(|value| Message::LockInputChanged(SecretText(value)))
+                    .on_submit(Message::LockSubmit)
+                    .into(),
                 );
-                let button_tokens = tokens.clone();
                 items.push(
-                    button(text(strings.lock_unlock).size(size_body))
-                        .on_press(Message::LockSubmit)
-                        .padding([6.0, 12.0])
+                    components::primary_button(tokens, strings.lock_unlock, Message::LockSubmit)
                         .width(Length::Fill)
-                        .style(move |_, status| style::primary_button(&button_tokens, status))
                         .into(),
                 );
             } else {
@@ -2195,13 +2124,9 @@ impl ShellApp {
                         .style(move |_| style::colored_text_style(color))
                         .into(),
                 );
-                let button_tokens = tokens.clone();
                 items.push(
-                    button(text(strings.lock_continue).size(size_body))
-                        .on_press(Message::LockSubmit)
-                        .padding([6.0, 12.0])
+                    components::primary_button(tokens, strings.lock_continue, Message::LockSubmit)
                         .width(Length::Fill)
-                        .style(move |_, status| style::primary_button(&button_tokens, status))
                         .into(),
                 );
             }
@@ -2214,16 +2139,14 @@ impl ShellApp {
             );
         }
 
-        let card_tokens = tokens.clone();
-        let card = container(
+        let card = components::card(
+            tokens,
             column(items)
                 .spacing(spacing.medium)
                 .width(Length::Fill)
                 .align_x(Alignment::Center),
         )
-        .padding(spacing.large)
-        .width(Length::Fixed(420.0))
-        .style(move |_| style::surface(&card_tokens));
+        .width(Length::Fixed(420.0));
         let card_layer = container(card)
             .width(Length::Fill)
             .height(Length::Fill)
@@ -2332,14 +2255,14 @@ impl ShellApp {
         let size_body = tokens.typography.font_size_body;
         let size_small = tokens.typography.font_size_small;
 
-        let input_tokens = tokens.clone();
-        let search = text_input(self.strings.launcher_placeholder, &self.launcher.query)
-            .id(self.launcher_input_id.clone())
-            .on_input(Message::LauncherQueryChanged)
-            .on_submit(Message::LauncherSubmit)
-            .padding([6.0, 8.0])
-            .width(Length::Fill)
-            .style(move |_, status| style::text_input(&input_tokens, status));
+        let search = components::text_input(
+            tokens,
+            self.strings.launcher_placeholder,
+            &self.launcher.query,
+        )
+        .id(self.launcher_input_id.clone())
+        .on_input(Message::LauncherQueryChanged)
+        .on_submit(Message::LauncherSubmit);
 
         let mut items: Vec<Element<'_, Message>> = Vec::new();
         items.push(
@@ -2360,19 +2283,7 @@ impl ShellApp {
                 .into(),
         );
         if let Some(error) = &self.launcher.error {
-            let error_color = tokens.colors.error;
-            let banner_tokens = tokens.clone();
-            items.push(
-                container(
-                    text(error.clone())
-                        .size(size_small)
-                        .style(move |_| style::colored_text_style(error_color)),
-                )
-                .padding([6.0, 8.0])
-                .width(Length::Fill)
-                .style(move |_| flat_banner_style(&banner_tokens, error_color))
-                .into(),
-            );
+            items.push(components::banner(tokens, error.clone(), tokens.colors.error).into());
         }
 
         let list: Element<'_, Message> = if self.launcher.results.is_empty() {
@@ -2393,37 +2304,17 @@ impl ShellApp {
                     continue;
                 };
                 let selected = position == self.launcher.selected;
-                let row_tokens = tokens.clone();
-                let icon = image_widget(application_icon(app, tokens))
-                    .width(24)
-                    .height(24);
-                let text_color = tokens.colors.text;
-                let comment_color = tokens.colors.text_muted;
-                let mut labels: Vec<Element<'_, Message>> = vec![
-                    text(app.name.clone())
-                        .size(size_body)
-                        .style(move |_| style::colored_text_style(text_color))
-                        .into(),
-                ];
-                if let Some(comment) = &app.comment {
-                    labels.push(
-                        text(comment.clone())
-                            .size(size_small)
-                            .style(move |_| style::colored_text_style(comment_color))
-                            .into(),
-                    );
-                }
-                let content = row![icon, column(labels).spacing(1.0).width(Length::Fill),]
-                    .spacing(spacing.small)
-                    .align_y(Alignment::Center)
-                    .width(Length::Fill);
                 rows.push(
-                    button(content)
-                        .on_press(Message::LauncherResult(position))
-                        .padding([6.0, 8.0])
-                        .width(Length::Fill)
-                        .style(move |_, status| style::toggle_button(&row_tokens, selected, status))
-                        .into(),
+                    components::icon_menu_row(
+                        tokens,
+                        application_icon(app, tokens),
+                        24.0,
+                        app.name.clone(),
+                        app.comment.clone(),
+                        selected,
+                        Message::LauncherResult(position),
+                    )
+                    .into(),
                 );
             }
             scrollable(column(rows).spacing(spacing.xs).width(Length::Fill))
@@ -2432,11 +2323,11 @@ impl ShellApp {
         };
         items.push(list);
 
-        let card_tokens = tokens.clone();
-        let card = container(column(items).spacing(spacing.medium).width(Length::Fill))
-            .padding(spacing.large)
-            .width(Length::Fixed(620.0))
-            .style(move |_| style::surface(&card_tokens));
+        let card = components::card(
+            tokens,
+            column(items).spacing(spacing.medium).width(Length::Fill),
+        )
+        .width(Length::Fixed(620.0));
 
         let card_layer = container(card)
             .width(Length::Fill)
@@ -2550,18 +2441,18 @@ impl ShellApp {
                     .size(size_body)
                     .into(),
             );
-            let cancel_tokens = tokens.clone();
-            let confirm_tokens = tokens.clone();
-            let cancel = button(text(strings.session_cancel).size(size_body))
-                .on_press(Message::SessionMenuCancel)
-                .padding([6.0, 10.0])
-                .width(Length::Fill)
-                .style(move |_, status| style::secondary_button(&cancel_tokens, status));
-            let confirm = button(text(strings.session_confirm).size(size_body))
-                .on_press(Message::SessionMenuConfirm)
-                .padding([6.0, 10.0])
-                .width(Length::Fill)
-                .style(move |_, status| style::primary_button(&confirm_tokens, status));
+            let cancel = components::secondary_button(
+                tokens,
+                strings.session_cancel,
+                Message::SessionMenuCancel,
+            )
+            .width(Length::Fill);
+            let confirm = components::primary_button(
+                tokens,
+                strings.session_confirm,
+                Message::SessionMenuConfirm,
+            )
+            .width(Length::Fill);
             children.push(
                 row![cancel, confirm]
                     .spacing(spacing.small)
