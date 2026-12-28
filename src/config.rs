@@ -7,7 +7,7 @@
 //! unreadable background image emits a warning and renders the default
 //! FoxyCat background.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use foxycat_config::{
     Component, ConfigSchema, Constraint, LoadOptions, Loaded, load, load_and_log,
@@ -86,6 +86,15 @@ pub fn load_shell_config() -> ShellConfig {
 /// Loads configuration without logging, for tests and explicit callers.
 pub fn load_shell_config_from(options: &LoadOptions) -> Loaded<ShellConfig> {
     load::<ShellConfig>(options)
+}
+
+/// Loads `shell.toml` from explicit system and full user config directories
+/// (e.g. `/etc/foxycat` and `~/.config/foxycat`) and logs diagnostics.
+pub fn load_shell_config_from_dirs(system_dir: &Path, user_dir: &Path) -> Loaded<ShellConfig> {
+    let options = LoadOptions::new(Component::Shell)
+        .with_system_dir(system_dir)
+        .with_user_config_dir(user_dir);
+    load_and_log(&options)
 }
 
 #[cfg(test)]

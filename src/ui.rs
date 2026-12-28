@@ -30,14 +30,15 @@ use foxycat_ui::iced::{
 use foxycat_ui::outputs::logical_position;
 use foxycat_ui::shell::{
     Anchor, ExWlSettings, ExWlShellCustomAction, ExWlShellCustomActionWithId,
-    KeyboardInteractivity, Layer, LayerShellSettings, LayerSize, Margin, NewLayerShellSettings,
-    OutputOption, ShellEvent, ShellReceiver, ShellType, StartMode, channel, daemon,
+    IcedXdgWindowSettings, KeyboardInteractivity, Layer, LayerShellSettings, LayerSize, Margin,
+    NewLayerShellSettings, OutputOption, PixelSize, ShellEvent, ShellReceiver, ShellType,
+    StartMode, channel, daemon,
 };
 use foxycat_ui::theme::Theme as FoxyTheme;
 use foxycat_ui::{icons, style, surfaces};
 use tracing::{debug, info, warn};
 
-use crate::config::{ShellConfig, load_shell_config};
+use crate::config::{ShellConfig, load_shell_config, load_shell_config_from_dirs};
 use crate::control::{ControlCommand, spawn_control_service};
 use crate::launcher::{
     Application, discover_applications_from_env, resolve_icon_path_from_env, search_applications,
@@ -50,6 +51,10 @@ use crate::pam::{
     PamOutcome, PamPrompt, PamPromptEvent, PamReply, PamResultEvent, backoff_seconds, current_user,
     spawn_pam_auth,
 };
+use crate::settings::{
+    KNOWN_ACTIONS, SettingsChordError, SettingsErrors, SettingsFieldError, SettingsForm,
+    SettingsPaths, load_settings_form, signal_parent_sighup, validate_settings,
+};
 use crate::wm_ipc::{ShellState, WmIpcCommand, WmIpcEvent, spawn_wm_client_from_env};
 
 const MAX_TITLE_CHARS: usize = 48;
@@ -57,6 +62,12 @@ const TOAST_HEIGHT: f32 = 88.0;
 const NOTIFICATION_WIDTH: u32 = 380;
 const SESSION_MENU_WIDTH: u32 = 300;
 const SESSION_MENU_HEIGHT: u32 = 360;
+pub const SETTINGS_APP_ID: &str = "foxycat-settings";
+const SETTINGS_WIDTH: u32 = 760;
+const SETTINGS_HEIGHT: u32 = 560;
+const SETTINGS_LABEL_WIDTH: f32 = 260.0;
+
+type ReloadSignal = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
 #[derive(Clone)]
 struct ChannelSlot<T>(Arc<Mutex<Option<UnboundedReceiver<T>>>>);
@@ -168,12 +179,26 @@ enum ShellKey {
     Escape,
     Previous,
     Next,
+    FocusNext,
+    FocusPrevious,
+}
+
+#[derive(Debug, Clone, Default)]
+struct SettingsWindowState {
+    form: SettingsForm,
+    errors: SettingsErrors,
+    save_error: Option<String>,
+    wm_reload_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 enum Message {
     NewLayerShell {
         settings: NewLayerShellSettings,
+        id: window::Id,
+    },
+    NewBaseWindow {
+        settings: IcedXdgWindowSettings,
         id: window::Id,
     },
     Shell(ShellEvent),
@@ -216,6 +241,17 @@ enum Message {
     LockTick {
         generation: u64,
     },
+    SettingsBackgroundChanged(String),
+    SettingsPanelPosition(String),
+    SettingsKeyboardLayoutChanged(String),
+    SettingsKeyboardVariantChanged(String),
+    SettingsKeyboardOptionsChanged(String),
+    SettingsKeybindingChanged {
+        action: String,
+        chord: String,
+    },
+    SettingsSave,
+    SettingsCancel,
 }
 
 impl TryInto<ExWlShellCustomActionWithId> for Message {
@@ -226,6 +262,10 @@ impl TryInto<ExWlShellCustomActionWithId> for Message {
             Self::NewLayerShell { settings, id } => Ok(ExWlShellCustomActionWithId::new(
                 None,
                 ExWlShellCustomAction::NewLayerShell { settings, id },
+            )),
+            Self::NewBaseWindow { settings, id } => Ok(ExWlShellCustomActionWithId::new(
+                None,
+                ExWlShellCustomAction::NewBaseWindow { settings, id },
             )),
             Self::LockAction => Ok(ExWlShellCustomActionWithId::new(
                 None,
@@ -332,7 +372,7 @@ fn raw_event_filter(
     window: window::Id,
 ) -> Option<Message> {
     match event {
-        iced::Event::Keyboard(KeyboardEvent::KeyPressed { key, .. }) => match key {
+        iced::Event::Keyboard(KeyboardEvent::KeyPressed { key, modifiers, .. }) => match key {
             Key::Named(Named::Escape) => Some(Message::KeyPressed {
                 window,
                 key: ShellKey::Escape,
@@ -344,6 +384,14 @@ fn raw_event_filter(
             Key::Named(Named::ArrowDown) => Some(Message::KeyPressed {
                 window,
                 key: ShellKey::Next,
+            }),
+            Key::Named(Named::Tab) => Some(Message::KeyPressed {
+                window,
+                key: if modifiers.shift() {
+                    ShellKey::FocusPrevious
+                } else {
+                    ShellKey::FocusNext
+                },
             }),
             _ => None,
         },
@@ -591,6 +639,146 @@ fn info_banner<'a>(
     .into()
 }
 
+fn settings_section_heading<'a>(tokens: &FoxyTheme, label: &'static str) -> Element<'a, Message> {
+    let color = tokens.colors.primary;
+    let size = tokens.typography.font_size_body;
+    text(label)
+        .size(size)
+        .style(move |_| style::colored_text_style(color))
+        .into()
+}
+
+fn settings_error_text<'a>(tokens: &FoxyTheme, message: String) -> Element<'a, Message> {
+    let color = tokens.colors.error;
+    let size = tokens.typography.font_size_small;
+    text(message)
+        .size(size)
+        .style(move |_| style::colored_text_style(color))
+        .into()
+}
+
+fn settings_text_input<'a>(
+    tokens: &FoxyTheme,
+    placeholder: &'a str,
+    value: &'a str,
+    on_input: fn(String) -> Message,
+) -> Element<'a, Message> {
+    let input_tokens = tokens.clone();
+    let padding = tokens.spacing.small;
+    let size = tokens.typography.font_size_body;
+    text_input(placeholder, value)
+        .on_input(on_input)
+        .on_submit(Message::SettingsSave)
+        .padding(padding)
+        .size(size)
+        .width(Length::Fill)
+        .style(move |_, status| style::text_input(&input_tokens, status))
+        .into()
+}
+
+fn settings_field<'a>(
+    tokens: &FoxyTheme,
+    label: &'static str,
+    placeholder: &'a str,
+    value: &'a str,
+    on_input: fn(String) -> Message,
+    error: Option<String>,
+) -> Element<'a, Message> {
+    let label_color = tokens.colors.text_muted;
+    let label_size = tokens.typography.font_size_small;
+    let gap = tokens.spacing.xs;
+    let mut items: Vec<Element<'a, Message>> = Vec::new();
+    items.push(
+        text(label)
+            .size(label_size)
+            .style(move |_| style::colored_text_style(label_color))
+            .into(),
+    );
+    items.push(settings_text_input(tokens, placeholder, value, on_input));
+    if let Some(error) = error {
+        items.push(settings_error_text(tokens, error));
+    }
+    column(items).spacing(gap).width(Length::Fill).into()
+}
+
+fn settings_keybinding_row<'a>(
+    tokens: &FoxyTheme,
+    label: &'static str,
+    action: &'static str,
+    chord: &'a str,
+    placeholder: &'static str,
+    error: Option<String>,
+) -> Element<'a, Message> {
+    let label_color = tokens.colors.text_muted;
+    let label_size = tokens.typography.font_size_small;
+    let label_widget = text(label)
+        .size(label_size)
+        .width(Length::Fixed(SETTINGS_LABEL_WIDTH))
+        .style(move |_| style::colored_text_style(label_color));
+    let input_tokens = tokens.clone();
+    let padding = tokens.spacing.small;
+    let size = tokens.typography.font_size_body;
+    let input = text_input(placeholder, chord)
+        .on_input(move |value| Message::SettingsKeybindingChanged {
+            action: action.to_owned(),
+            chord: value,
+        })
+        .on_submit(Message::SettingsSave)
+        .padding(padding)
+        .size(size)
+        .width(Length::Fill)
+        .style(move |_, status| style::text_input(&input_tokens, status));
+    let mut right: Vec<Element<'a, Message>> = vec![input.into()];
+    if let Some(error) = error {
+        right.push(settings_error_text(tokens, error));
+    }
+    row![
+        label_widget,
+        column(right).spacing(tokens.spacing.xs).width(Length::Fill)
+    ]
+    .spacing(tokens.spacing.medium)
+    .align_y(Alignment::Start)
+    .width(Length::Fill)
+    .into()
+}
+
+fn settings_field_error_label(strings: ShellStrings, error: SettingsFieldError) -> &'static str {
+    match error {
+        SettingsFieldError::InvalidPanelPosition => strings.settings_error_panel_position,
+        SettingsFieldError::InvalidBackgroundImage => strings.settings_error_background_image,
+        SettingsFieldError::EmptyKeyboardLayout => strings.settings_error_keyboard_layout,
+        SettingsFieldError::ControlCharacters => strings.settings_error_control_characters,
+    }
+}
+
+fn settings_chord_error_label(strings: ShellStrings, error: SettingsChordError) -> &'static str {
+    match error {
+        SettingsChordError::InvalidSyntax => strings.settings_error_chord_syntax,
+        SettingsChordError::Duplicate => strings.settings_error_chord_duplicate,
+    }
+}
+
+fn keybinding_action_label(strings: ShellStrings, action: &str) -> &'static str {
+    match action {
+        "spawn_terminal" => strings.keybinding_spawn_terminal,
+        "spawn_files" => strings.keybinding_spawn_files,
+        "toggle_launcher" => strings.keybinding_toggle_launcher,
+        "lock_session" => strings.keybinding_lock_session,
+        "cycle_next_window" => strings.keybinding_cycle_next_window,
+        "cycle_prev_window" => strings.keybinding_cycle_prev_window,
+        "close_window" => strings.keybinding_close_window,
+        "workspace_next" => strings.keybinding_workspace_next,
+        "workspace_prev" => strings.keybinding_workspace_prev,
+        "move_window_to_next_workspace" => strings.keybinding_move_window_to_next_workspace,
+        "move_window_to_prev_workspace" => strings.keybinding_move_window_to_prev_workspace,
+        "snap_left" => strings.keybinding_snap_left,
+        "snap_right" => strings.keybinding_snap_right,
+        "toggle_maximize" => strings.keybinding_toggle_maximize,
+        "restore_or_minimize" => strings.keybinding_restore_or_minimize,
+        _ => strings.settings_keybindings_heading,
+    }
+}
+
 struct LauncherState {
     open: bool,
     query: String,
@@ -657,6 +845,10 @@ struct ShellApp {
     session_menu: SessionMenuState,
     clock: DateSnapshot,
     launcher_input_id: iced::widget::Id,
+    settings_paths: SettingsPaths,
+    settings_window: Option<window::Id>,
+    settings: SettingsWindowState,
+    reload_signal: ReloadSignal,
 }
 
 impl ShellApp {
@@ -678,10 +870,14 @@ impl ShellApp {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::NewLayerShell { .. } => Task::none(),
+            Message::NewLayerShell { .. } | Message::NewBaseWindow { .. } => Task::none(),
             Message::Shell(event) => self.handle_shell_event(event),
             Message::WindowClosed(window) => {
                 self.lock.windows.remove(&window);
+                if self.settings_window == Some(window) {
+                    self.settings_window = None;
+                    self.settings = SettingsWindowState::default();
+                }
                 if let Some(role) = self.windows.remove(&window) {
                     match role {
                         WindowRole::Launcher { .. } if self.launcher_window == Some(window) => {
@@ -734,6 +930,14 @@ impl ShellApp {
             },
             Message::ToggleLauncher => self.toggle_launcher(),
             Message::KeyPressed { window, key } => {
+                if self.settings_window == Some(window) {
+                    return match key {
+                        ShellKey::Escape => self.close_settings_window(),
+                        ShellKey::FocusNext => operation::focus_next(),
+                        ShellKey::FocusPrevious => operation::focus_previous(),
+                        _ => Task::none(),
+                    };
+                }
                 if self.launcher_window == Some(window) && self.launcher.open {
                     return match key {
                         ShellKey::Escape => self.close_launcher(),
@@ -745,6 +949,7 @@ impl ShellApp {
                             self.move_launcher_selection(true);
                             Task::none()
                         }
+                        _ => Task::none(),
                     };
                 }
                 if self.session_menu_window == Some(window)
@@ -816,14 +1021,7 @@ impl ShellApp {
                 Task::none()
             }
             Message::SessionMenuLock => self.request_lock(),
-            Message::SessionMenuSettings => {
-                self.session_menu.notice = Some(self.strings.settings_pending.to_owned());
-                self.session_menu.error = None;
-                info!(
-                    "settings requested from session menu; settings window arrives in a later milestone"
-                );
-                Task::none()
-            }
+            Message::SessionMenuSettings => self.open_settings(),
             Message::SessionActionResult(result) => {
                 if self.lock.phase != LockPhase::Unlocked {
                     self.session_menu.pending = None;
@@ -908,7 +1106,189 @@ impl ShellApp {
                 }
                 Task::none()
             }
+            Message::SettingsBackgroundChanged(value) => {
+                if self.settings_window.is_some() {
+                    self.settings.form.background_image = value;
+                    self.settings.errors.background_image = None;
+                    self.clear_settings_banners();
+                }
+                Task::none()
+            }
+            Message::SettingsPanelPosition(position) => {
+                if self.settings_window.is_some() {
+                    self.settings.form.panel_position = position;
+                    self.settings.errors.panel_position = None;
+                    self.clear_settings_banners();
+                }
+                Task::none()
+            }
+            Message::SettingsKeyboardLayoutChanged(value) => {
+                if self.settings_window.is_some() {
+                    self.settings.form.keyboard_layout = value;
+                    self.settings.errors.keyboard_layout = None;
+                    self.clear_settings_banners();
+                }
+                Task::none()
+            }
+            Message::SettingsKeyboardVariantChanged(value) => {
+                if self.settings_window.is_some() {
+                    self.settings.form.keyboard_variant = value;
+                    self.settings.errors.keyboard_variant = None;
+                    self.clear_settings_banners();
+                }
+                Task::none()
+            }
+            Message::SettingsKeyboardOptionsChanged(value) => {
+                if self.settings_window.is_some() {
+                    self.settings.form.keyboard_options = value;
+                    self.settings.errors.keyboard_options = None;
+                    self.clear_settings_banners();
+                }
+                Task::none()
+            }
+            Message::SettingsKeybindingChanged { action, chord } => {
+                if self.settings_window.is_some() {
+                    self.settings.form.keybindings.insert(action.clone(), chord);
+                    self.settings.errors.keybindings.remove(&action);
+                    self.clear_settings_banners();
+                }
+                Task::none()
+            }
+            Message::SettingsSave => self.save_settings(),
+            Message::SettingsCancel => self.close_settings_window(),
         }
+    }
+
+    fn clear_settings_banners(&mut self) {
+        self.settings.save_error = None;
+        self.settings.wm_reload_error = None;
+    }
+
+    fn open_settings(&mut self) -> Task<Message> {
+        if self.lock.phase != LockPhase::Unlocked {
+            return Task::none();
+        }
+        let close_menu = self.close_session_menu();
+        if self.settings_window.is_some() {
+            return close_menu;
+        }
+        let form = load_settings_form(&self.settings_paths, |key| std::env::var_os(key));
+        self.settings = SettingsWindowState {
+            form,
+            errors: SettingsErrors::default(),
+            save_error: None,
+            wm_reload_error: None,
+        };
+        let id = window::Id::unique();
+        self.settings_window = Some(id);
+        info!(
+            window = ?id,
+            user_config = %self.settings_paths.user_dir.display(),
+            "opening settings window"
+        );
+        let settings = IcedXdgWindowSettings {
+            size: Some(PixelSize::px(SETTINGS_WIDTH, SETTINGS_HEIGHT)),
+            app_id: Some(SETTINGS_APP_ID.to_owned()),
+            ..Default::default()
+        };
+        Task::batch([
+            close_menu,
+            Task::done(Message::NewBaseWindow { settings, id }),
+        ])
+    }
+
+    fn close_settings_window(&mut self) -> Task<Message> {
+        let Some(window) = self.settings_window.take() else {
+            self.clear_settings_banners();
+            return Task::none();
+        };
+        self.settings = SettingsWindowState::default();
+        iced::window::close(window)
+    }
+
+    fn save_settings(&mut self) -> Task<Message> {
+        if self.settings_window.is_none() {
+            return Task::none();
+        }
+        let edits = self.settings.form.edits();
+        let errors = validate_settings(&self.settings_paths, &edits);
+        if !errors.is_empty() {
+            self.settings.errors = errors;
+            self.clear_settings_banners();
+            return Task::none();
+        }
+        self.settings.errors = SettingsErrors::default();
+        if let Err(error) = crate::settings::save_settings(&self.settings_paths, &edits) {
+            warn!(%error, "failed to save settings");
+            self.settings.wm_reload_error = None;
+            self.settings.save_error =
+                Some(format!("{}: {error}", self.strings.settings_save_failed));
+            return Task::none();
+        }
+        let apply_task = self.apply_saved_shell_config();
+        match (self.reload_signal)() {
+            Ok(()) => {
+                let confirmation = self.strings.settings_saved.to_owned();
+                let _ = self.notification_hub.notify(
+                    "FoxyCat".to_owned(),
+                    0,
+                    String::new(),
+                    confirmation,
+                    String::new(),
+                    3000,
+                );
+                self.settings.save_error = None;
+                self.settings.wm_reload_error = None;
+                let close_task = self.close_settings_window();
+                Task::batch([apply_task, close_task])
+            }
+            Err(error) => {
+                warn!(%error, "failed to signal window manager configuration reload");
+                self.settings.save_error = None;
+                self.settings.wm_reload_error = Some(format!(
+                    "{}: {error}",
+                    self.strings.settings_wm_reload_failed
+                ));
+                apply_task
+            }
+        }
+    }
+
+    fn apply_saved_shell_config(&mut self) -> Task<Message> {
+        let loaded = load_shell_config_from_dirs(
+            &self.settings_paths.system_dir,
+            &self.settings_paths.user_dir,
+        );
+        if loaded.has_errors() {
+            warn!(
+                errors = loaded.errors().count(),
+                "saved shell configuration had errors; built-in defaults applied"
+            );
+        }
+        self.config = loaded.config;
+        self.background = load_background(&self.config, &self.tokens);
+        self.panel_height = panel_height(&self.tokens);
+
+        let mut tasks = Vec::new();
+        let stale_layers: Vec<window::Id> = self
+            .windows
+            .iter()
+            .filter_map(|(window, role)| match role {
+                WindowRole::Background { .. } | WindowRole::Panel { .. } => Some(*window),
+                _ => None,
+            })
+            .collect();
+        for window in stale_layers {
+            self.windows.remove(&window);
+            tasks.push(iced::window::close(window));
+        }
+        for (_, window) in self.notification_windows.drain(..) {
+            if self.windows.remove(&window).is_some() {
+                tasks.push(iced::window::close(window));
+            }
+        }
+        tasks.push(self.reconcile_windows());
+        Task::batch(tasks)
     }
 
     fn request_lock(&mut self) -> Task<Message> {
@@ -925,6 +1305,7 @@ impl ShellApp {
         let mut tasks = Vec::new();
         tasks.push(self.close_launcher());
         tasks.push(self.close_session_menu());
+        tasks.push(self.close_settings_window());
         for (_, window) in self.notification_windows.drain(..) {
             self.windows.remove(&window);
             tasks.push(iced::window::close(window));
@@ -1411,7 +1792,14 @@ impl ShellApp {
         Task::batch(tasks)
     }
 
+    fn window_title(&self, window: window::Id) -> Option<String> {
+        (self.settings_window == Some(window)).then(|| self.strings.settings_title.to_owned())
+    }
+
     fn view(&self, window: window::Id) -> Element<'_, Message> {
+        if self.settings_window == Some(window) {
+            return self.settings_view();
+        }
         if let Some(lock_output) = self.lock.windows.get(&window) {
             let interactive = match lock_output {
                 Some(output_id) => Some(*output_id) == self.primary_output_id(),
@@ -1433,6 +1821,216 @@ impl ShellApp {
             Some(WindowRole::SessionMenu { .. }) => self.session_menu_view(),
             None => empty_view(),
         }
+    }
+
+    fn settings_view(&self) -> Element<'_, Message> {
+        let tokens = &self.tokens;
+        let strings = self.strings;
+        let gap_xs = tokens.spacing.xs;
+        let gap_small = tokens.spacing.small;
+        let gap_medium = tokens.spacing.medium;
+        let gap_large = tokens.spacing.large;
+        let size_body = tokens.typography.font_size_body;
+        let size_small = tokens.typography.font_size_small;
+        let size_title = tokens.typography.font_size_title;
+        let form = &self.settings.form;
+        let errors = &self.settings.errors;
+
+        let mut sections: Vec<Element<'_, Message>> = Vec::new();
+        let title_color = tokens.colors.primary;
+        sections.push(
+            text(strings.settings_title)
+                .size(size_title)
+                .style(move |_| style::colored_text_style(title_color))
+                .into(),
+        );
+        if let Some(error) = &self.settings.save_error {
+            sections.push(info_banner(tokens, error.clone(), tokens.colors.error));
+        }
+        if let Some(error) = &self.settings.wm_reload_error {
+            sections.push(info_banner(tokens, error.clone(), tokens.colors.error));
+        }
+
+        sections.push(settings_section_heading(
+            tokens,
+            strings.settings_section_shell,
+        ));
+        sections.push(settings_field(
+            tokens,
+            strings.settings_background_label,
+            strings.settings_background_placeholder,
+            &form.background_image,
+            Message::SettingsBackgroundChanged,
+            errors
+                .background_image
+                .map(|error| settings_field_error_label(strings, error).to_owned()),
+        ));
+        let label_tokens = tokens.clone();
+        sections.push(
+            text(strings.settings_panel_position_label)
+                .size(size_small)
+                .style(move |_| style::muted_text_style(&label_tokens))
+                .into(),
+        );
+        let top_selected = form.panel_position == "top";
+        let bottom_selected = form.panel_position == "bottom";
+        let top_tokens = tokens.clone();
+        let bottom_tokens = tokens.clone();
+        let top_button = button(text(strings.settings_panel_top).size(size_body))
+            .on_press(Message::SettingsPanelPosition("top".to_owned()))
+            .padding([gap_small, gap_medium])
+            .width(Length::Fill)
+            .style(move |_, status| {
+                if top_selected {
+                    style::primary_button(&top_tokens, status)
+                } else {
+                    style::secondary_button(&top_tokens, status)
+                }
+            });
+        let bottom_button = button(text(strings.settings_panel_bottom).size(size_body))
+            .on_press(Message::SettingsPanelPosition("bottom".to_owned()))
+            .padding([gap_small, gap_medium])
+            .width(Length::Fill)
+            .style(move |_, status| {
+                if bottom_selected {
+                    style::primary_button(&bottom_tokens, status)
+                } else {
+                    style::secondary_button(&bottom_tokens, status)
+                }
+            });
+        let mut panel_items: Vec<Element<'_, Message>> = vec![
+            row![top_button, bottom_button]
+                .spacing(gap_small)
+                .width(Length::Fill)
+                .into(),
+        ];
+        if let Some(error) = errors.panel_position {
+            panel_items.push(settings_error_text(
+                tokens,
+                settings_field_error_label(strings, error).to_owned(),
+            ));
+        }
+        sections.push(
+            column(panel_items)
+                .spacing(gap_xs)
+                .width(Length::Fill)
+                .into(),
+        );
+
+        sections.push(settings_section_heading(
+            tokens,
+            strings.settings_section_input,
+        ));
+        sections.push(settings_field(
+            tokens,
+            strings.settings_keyboard_layout_label,
+            strings.settings_keyboard_layout_placeholder,
+            &form.keyboard_layout,
+            Message::SettingsKeyboardLayoutChanged,
+            errors
+                .keyboard_layout
+                .map(|error| settings_field_error_label(strings, error).to_owned()),
+        ));
+        sections.push(settings_field(
+            tokens,
+            strings.settings_keyboard_variant_label,
+            strings.settings_keyboard_variant_placeholder,
+            &form.keyboard_variant,
+            Message::SettingsKeyboardVariantChanged,
+            errors
+                .keyboard_variant
+                .map(|error| settings_field_error_label(strings, error).to_owned()),
+        ));
+        sections.push(settings_field(
+            tokens,
+            strings.settings_keyboard_options_label,
+            strings.settings_keyboard_options_placeholder,
+            &form.keyboard_options,
+            Message::SettingsKeyboardOptionsChanged,
+            errors
+                .keyboard_options
+                .map(|error| settings_field_error_label(strings, error).to_owned()),
+        ));
+        let hint_tokens = tokens.clone();
+        sections.push(
+            text(strings.settings_keybindings_heading)
+                .size(size_small)
+                .style(move |_| style::colored_text_style(hint_tokens.colors.text))
+                .into(),
+        );
+        let hint_tokens = tokens.clone();
+        sections.push(
+            text(strings.settings_chord_hint)
+                .size(size_small)
+                .style(move |_| style::muted_text_style(&hint_tokens))
+                .into(),
+        );
+        for action in KNOWN_ACTIONS {
+            let chord = form
+                .keybindings
+                .get(action)
+                .map(String::as_str)
+                .unwrap_or("");
+            let error = errors
+                .keybindings
+                .get(action)
+                .map(|error| settings_chord_error_label(strings, *error).to_owned());
+            sections.push(settings_keybinding_row(
+                tokens,
+                keybinding_action_label(strings, action),
+                action,
+                chord,
+                strings.settings_keybinding_placeholder,
+                error,
+            ));
+        }
+
+        sections.push(settings_section_heading(
+            tokens,
+            strings.settings_section_about,
+        ));
+        let version = format!(
+            "{}: {}",
+            strings.settings_version_label,
+            env!("CARGO_PKG_VERSION")
+        );
+        let version_tokens = tokens.clone();
+        sections.push(
+            text(version)
+                .size(size_body)
+                .style(move |_| style::muted_text_style(&version_tokens))
+                .into(),
+        );
+
+        let cancel_tokens = tokens.clone();
+        let save_tokens = tokens.clone();
+        let footer = row![
+            Space::new().width(Length::Fill),
+            button(text(strings.settings_cancel).size(size_body))
+                .on_press(Message::SettingsCancel)
+                .padding([gap_small, gap_medium])
+                .style(move |_, status| style::secondary_button(&cancel_tokens, status)),
+            button(text(strings.settings_save).size(size_body))
+                .on_press(Message::SettingsSave)
+                .padding([gap_small, gap_medium])
+                .style(move |_, status| style::primary_button(&save_tokens, status)),
+        ]
+        .spacing(gap_small)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+        let content = column(sections).spacing(gap_medium).width(Length::Fill);
+        let scroll = scrollable(content).height(Length::Fill).width(Length::Fill);
+        let layout = column![scroll, footer]
+            .spacing(gap_medium)
+            .width(Length::Fill)
+            .height(Length::Fill);
+        let root_tokens = tokens.clone();
+        container(layout)
+            .padding(gap_large)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_| style::background(&root_tokens))
+            .into()
     }
 
     fn background_view(&self) -> Element<'_, Message> {
@@ -2048,6 +2646,10 @@ pub fn run_shell(locale: Locale) -> Result<(), String> {
             session_menu: SessionMenuState::default(),
             clock: initial_clock.clone(),
             launcher_input_id: iced::widget::Id::unique(),
+            settings_paths: SettingsPaths::from_env(|key| std::env::var_os(key)),
+            settings_window: None,
+            settings: SettingsWindowState::default(),
+            reload_signal: Arc::new(signal_parent_sighup),
         };
         (app, Task::none())
     };
@@ -2059,6 +2661,7 @@ pub fn run_shell(locale: Locale) -> Result<(), String> {
             text_color: style::to_iced_color(state.tokens.colors.text),
         })
         .subscription(ShellApp::subscription)
+        .title(ShellApp::window_title)
         .on_new_shell(|info| {
             matches!(info.shell, ShellType::SessionLock)
                 .then_some(Message::SessionLockSurface(info.window))
@@ -2079,6 +2682,9 @@ pub fn run_shell(locale: Locale) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use foxycat_ipc::{OutputInfo, Snapshot, ToplevelInfo, WorkspaceInfo};
     use foxycat_ui::shell::{Anchor, Layer};
     use futures::channel::mpsc::TryRecvError;
@@ -2089,6 +2695,19 @@ mod tests {
             name: Some(name.to_owned()),
             logical_position: position,
         }
+    }
+
+    fn write_png(path: &std::path::Path) {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[255, 138, 31, 255]).unwrap();
+        }
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
     }
 
     fn test_app() -> ShellApp {
@@ -2173,6 +2792,12 @@ mod tests {
             session_menu: SessionMenuState::default(),
             clock: DateSnapshot::default(),
             launcher_input_id: iced::widget::Id::unique(),
+            settings_paths: SettingsPaths::for_test_root(std::path::Path::new(
+                "/nonexistent/foxycat-shell-test",
+            )),
+            settings_window: None,
+            settings: SettingsWindowState::default(),
+            reload_signal: Arc::new(|| Ok(())),
         }
     }
 
@@ -2492,10 +3117,15 @@ mod tests {
         assert_eq!(app.session_menu.confirmation, Some(SessionAction::Shutdown));
         let _ = app.update(Message::SessionMenuCancel);
 
+        let _ = app.update(Message::SessionMenuRequested);
         let _ = app.update(Message::SessionMenuSettings);
-        assert!(app.session_menu.notice.is_some());
-        let _ = app.update(Message::SessionMenuCancel);
-        assert!(app.session_menu.notice.is_none());
+        let settings_window = app.settings_window.expect("settings window opened");
+        assert!(!app.session_menu.open);
+        let _ = app.update(Message::KeyPressed {
+            window: settings_window,
+            key: ShellKey::Escape,
+        });
+        assert!(app.settings_window.is_none());
 
         let _ = app.update(Message::SessionMenuConfirm);
         assert!(
@@ -2647,5 +3277,404 @@ mod tests {
         assert!(app.lock.windows.contains_key(&lock_window));
         let _ = app.update(Message::WindowClosed(lock_window));
         assert!(!app.lock.windows.contains_key(&lock_window));
+    }
+
+    /// REQ: FR-SHELL-018/019 — Settings opens one xdg-shell toplevel with the
+    /// expected app_id, closes the session menu, rejects duplicate windows,
+    /// and Cancel/Escape close without writing.
+    #[test]
+    fn settings_window_open_single_instance_and_close_paths() {
+        let mut app = test_app();
+        app.outputs.insert(1, output_snapshot(1, "DP-1", (0, 0)));
+        let _ = app.update(Message::SessionMenuRequested);
+        assert!(app.session_menu.open);
+        let _ = app.update(Message::SessionMenuSettings);
+        let settings_window = app.settings_window.expect("settings window opened");
+        assert!(!app.session_menu.open);
+        assert_eq!(
+            app.window_title(settings_window).as_deref(),
+            Some(app.strings.settings_title)
+        );
+        let _ = app.view(settings_window);
+
+        let _ = app.update(Message::SessionMenuRequested);
+        let _ = app.update(Message::SessionMenuSettings);
+        assert_eq!(
+            app.settings_window,
+            Some(settings_window),
+            "choosing Settings again must not duplicate the window"
+        );
+
+        let _ = app.update(Message::KeyPressed {
+            window: settings_window,
+            key: ShellKey::Escape,
+        });
+        assert!(app.settings_window.is_none());
+
+        let _ = app.update(Message::SessionMenuSettings);
+        assert!(app.settings_window.is_some());
+        let _ = app.update(Message::SettingsCancel);
+        assert!(app.settings_window.is_none());
+        assert!(
+            !app.settings_paths.user_dir.exists(),
+            "cancel must not write user config"
+        );
+
+        let _ = app.update(Message::SessionMenuSettings);
+        let closed_window = app.settings_window.expect("reopened settings window");
+        app.settings.form.panel_position = "bottom".to_owned();
+        let _ = app.update(Message::WindowClosed(closed_window));
+        assert!(app.settings_window.is_none());
+    }
+
+    /// REQ: FR-SHELL-018 — settings toplevel action carries app_id
+    /// "foxycat-settings" and the settings view renders all sections.
+    #[test]
+    fn settings_window_uses_xdg_app_id() {
+        assert_eq!(SETTINGS_APP_ID, "foxycat-settings");
+        let id = window::Id::unique();
+        let settings = IcedXdgWindowSettings {
+            size: Some(PixelSize::px(SETTINGS_WIDTH, SETTINGS_HEIGHT)),
+            app_id: Some(SETTINGS_APP_ID.to_owned()),
+            ..Default::default()
+        };
+        let action: ExWlShellCustomActionWithId = Message::NewBaseWindow { settings, id }
+            .try_into()
+            .expect("action");
+        match action.1 {
+            ExWlShellCustomAction::NewBaseWindow {
+                settings,
+                id: action_id,
+            } => {
+                assert_eq!(action_id, id);
+                assert_eq!(settings.app_id.as_deref(), Some(SETTINGS_APP_ID));
+                assert_eq!(
+                    settings.size,
+                    Some(PixelSize::px(SETTINGS_WIDTH, SETTINGS_HEIGHT))
+                );
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+    }
+
+    /// REQ: FR-SHELL-018/019 — the form shows effective values from system
+    /// then user layers over defaults.
+    #[test]
+    fn settings_window_loads_effective_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paths = SettingsPaths::for_test_root(root);
+        write_png(&root.join("etc/foxycat/bg.png"));
+        fs::create_dir_all(&paths.system_dir).unwrap();
+        fs::create_dir_all(&paths.user_dir).unwrap();
+        fs::write(
+            paths.shell_system(),
+            format!(
+                "[background]\nimage = \"{}\"\n[panel]\nposition = \"bottom\"\n",
+                root.join("etc/foxycat/bg.png").display()
+            ),
+        )
+        .unwrap();
+        fs::write(paths.shell_user(), "[panel]\nposition = \"top\"\n").unwrap();
+        fs::write(
+            paths.wm_system(),
+            "[input.keyboard]\nlayout = \"de\"\nvariant = \"nodeadkeys\"\n[keybindings]\nsnap_left = \"Super+J\"\n",
+        )
+        .unwrap();
+        fs::write(
+            paths.wm_user(),
+            "[input.keyboard]\noptions = \"ctrl:nocaps\"\n[keybindings]\nlock_session = \"\"\n",
+        )
+        .unwrap();
+        let mut app = test_app();
+        app.settings_paths = paths;
+        let _ = app.update(Message::SessionMenuSettings);
+        let form = &app.settings.form;
+        assert_eq!(form.panel_position, "top");
+        assert_eq!(
+            form.background_image,
+            root.join("etc/foxycat/bg.png").display().to_string()
+        );
+        assert_eq!(form.keyboard_layout, "de");
+        assert_eq!(form.keyboard_variant, "nodeadkeys");
+        assert_eq!(form.keyboard_options, "ctrl:nocaps");
+        assert_eq!(form.keybindings["snap_left"], "Super+J");
+        assert_eq!(form.keybindings["lock_session"], "");
+        assert_eq!(form.keybindings["spawn_terminal"], "Super+Return");
+    }
+
+    /// REQ: FR-SHELL-019 — invalid fields and chords show inline errors and
+    /// block saving without writing any files.
+    #[test]
+    fn settings_validation_blocks_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SettingsPaths::for_test_root(dir.path());
+        fs::create_dir_all(&paths.system_dir).unwrap();
+        fs::write(paths.shell_system(), "[panel]\nposition = \"top\"\n").unwrap();
+        let mut app = test_app();
+        app.settings_paths = paths.clone();
+        app.outputs.insert(1, output_snapshot(1, "DP-1", (0, 0)));
+        let _ = app.update(Message::SessionMenuSettings);
+        let settings_window = app.settings_window.expect("settings window");
+        let _ = app.update(Message::SettingsPanelPosition("left".to_owned()));
+        let _ = app.update(Message::SettingsBackgroundChanged(
+            "relative.png".to_owned(),
+        ));
+        let _ = app.update(Message::SettingsKeyboardLayoutChanged(" ".to_owned()));
+        let _ = app.update(Message::SettingsKeybindingChanged {
+            action: "spawn_terminal".to_owned(),
+            chord: "Super+".to_owned(),
+        });
+        let _ = app.update(Message::SettingsKeybindingChanged {
+            action: "spawn_files".to_owned(),
+            chord: "super+shift+e".to_owned(),
+        });
+        let _ = app.update(Message::SettingsKeybindingChanged {
+            action: "snap_left".to_owned(),
+            chord: "shift+super+e".to_owned(),
+        });
+        let _ = app.update(Message::SettingsSave);
+        assert_eq!(app.settings_window, Some(settings_window));
+        assert_eq!(
+            app.settings.errors.panel_position,
+            Some(SettingsFieldError::InvalidPanelPosition)
+        );
+        assert_eq!(
+            app.settings.errors.background_image,
+            Some(SettingsFieldError::InvalidBackgroundImage)
+        );
+        assert_eq!(
+            app.settings.errors.keyboard_layout,
+            Some(SettingsFieldError::EmptyKeyboardLayout)
+        );
+        assert_eq!(
+            app.settings.errors.keybindings.get("spawn_terminal"),
+            Some(&SettingsChordError::InvalidSyntax)
+        );
+        assert_eq!(
+            app.settings.errors.keybindings.get("spawn_files"),
+            Some(&SettingsChordError::Duplicate)
+        );
+        assert_eq!(
+            app.settings.errors.keybindings.get("snap_left"),
+            Some(&SettingsChordError::Duplicate)
+        );
+        assert!(
+            !paths.user_dir.exists(),
+            "validation failure must not write"
+        );
+        let _ = app.view(settings_window);
+    }
+
+    /// REQ: FR-SHELL-019/020 — Save writes user-layer files atomically while
+    /// preserving unrelated keys, applies background/panel live, signals WM
+    /// SIGHUP, closes the window, and queues a localized confirmation.
+    #[test]
+    fn settings_save_applies_shell_keys_and_signals_wm() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paths = SettingsPaths::for_test_root(root);
+        fs::create_dir_all(&paths.system_dir).unwrap();
+        fs::write(paths.shell_system(), "[panel]\nposition = \"top\"\n").unwrap();
+        fs::write(paths.wm_system(), "[input.keyboard]\nlayout = \"us\"\n").unwrap();
+        fs::create_dir_all(&paths.user_dir).unwrap();
+        fs::write(
+            paths.shell_user(),
+            "# keep this comment\n[panel]\nposition = \"top\"\nunrelated = true\n",
+        )
+        .unwrap();
+        fs::write(
+            paths.wm_user(),
+            "# wm comment\nrenderer = \"pixman\"\n[input.keyboard]\nlayout = \"us\"\n[keybindings]\nunknown_action = \"Super+X\"\n",
+        )
+        .unwrap();
+        let background = root.join("wall.png");
+        write_png(&background);
+
+        let mut app = test_app();
+        app.settings_paths = paths.clone();
+        app.outputs.insert(1, output_snapshot(1, "DP-1", (0, 0)));
+        let _ = app.reconcile_windows();
+        let old_layers: Vec<window::Id> = app
+            .windows
+            .iter()
+            .filter_map(|(window, role)| match role {
+                WindowRole::Background { .. } | WindowRole::Panel { .. } => Some(*window),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(old_layers.len(), 2);
+
+        let signals = Arc::new(AtomicUsize::new(0));
+        let signals_for_hook = signals.clone();
+        app.reload_signal = Arc::new(move || {
+            signals_for_hook.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+
+        let _ = app.update(Message::SessionMenuSettings);
+        assert_eq!(app.settings.form.panel_position, "top");
+        let _ = app.update(Message::SettingsBackgroundChanged(
+            background.display().to_string(),
+        ));
+        let _ = app.update(Message::SettingsPanelPosition("bottom".to_owned()));
+        let _ = app.update(Message::SettingsKeyboardLayoutChanged("jp".to_owned()));
+        let _ = app.update(Message::SettingsKeyboardVariantChanged("kana".to_owned()));
+        let _ = app.update(Message::SettingsKeyboardOptionsChanged(
+            "ctrl:nocaps".to_owned(),
+        ));
+        let _ = app.update(Message::SettingsKeybindingChanged {
+            action: "spawn_files".to_owned(),
+            chord: "Super+F".to_owned(),
+        });
+        let _ = app.update(Message::SettingsSave);
+
+        assert_eq!(signals.load(Ordering::SeqCst), 1);
+        assert!(app.settings_window.is_none());
+        assert!(app.config.panel.is_bottom());
+        assert_eq!(
+            app.config.background.image.as_deref(),
+            Some(background.as_path())
+        );
+        let new_layers: Vec<window::Id> = app
+            .windows
+            .iter()
+            .filter_map(|(window, role)| match role {
+                WindowRole::Background { .. } | WindowRole::Panel { .. } => Some(*window),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(new_layers.len(), 2);
+        assert!(
+            new_layers.iter().all(|window| !old_layers.contains(window)),
+            "background/panel surfaces rebuild on live apply"
+        );
+
+        let shell_text = fs::read_to_string(paths.shell_user()).unwrap();
+        assert!(shell_text.contains("# keep this comment"));
+        assert!(shell_text.contains("unrelated = true"));
+        assert!(shell_text.contains("position = \"bottom\""));
+        assert!(shell_text.contains(&background.display().to_string()));
+        let wm_text = fs::read_to_string(paths.wm_user()).unwrap();
+        assert!(wm_text.contains("# wm comment"));
+        assert!(wm_text.contains("renderer = \"pixman\""));
+        assert!(wm_text.contains("unknown_action = \"Super+X\""));
+        assert!(wm_text.contains("layout = \"jp\""));
+        assert!(wm_text.contains("variant = \"kana\""));
+        assert!(wm_text.contains("options = \"ctrl:nocaps\""));
+        assert!(wm_text.contains("spawn_files = \"Super+F\""));
+        assert_eq!(
+            fs::read_to_string(paths.shell_system()).unwrap(),
+            "[panel]\nposition = \"top\"\n",
+            "system layer must never be written"
+        );
+        assert_eq!(
+            fs::read_to_string(paths.wm_system()).unwrap(),
+            "[input.keyboard]\nlayout = \"us\"\n"
+        );
+        let strings = ShellStrings::for_locale(Locale::En);
+        assert!(
+            app.notification_hub
+                .views()
+                .iter()
+                .any(|view| view.summary == strings.settings_saved),
+            "localized confirmation is shown"
+        );
+    }
+
+    /// REQ: FR-SHELL-020 — WM SIGHUP failure shows a clear diagnostic, keeps
+    /// the saved config/live shell apply, and leaves the window usable.
+    #[test]
+    fn settings_wm_reload_failure_shows_diagnostic() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SettingsPaths::for_test_root(dir.path());
+        fs::create_dir_all(&paths.system_dir).unwrap();
+        fs::write(paths.shell_system(), "[panel]\nposition = \"top\"\n").unwrap();
+        let mut app = test_app();
+        app.settings_paths = paths.clone();
+        app.outputs.insert(1, output_snapshot(1, "DP-1", (0, 0)));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_hook = calls.clone();
+        app.reload_signal = Arc::new(move || {
+            calls_for_hook.fetch_add(1, Ordering::SeqCst);
+            Err("simulated signal failure".to_owned())
+        });
+        let _ = app.update(Message::SessionMenuSettings);
+        let settings_window = app.settings_window.expect("settings window");
+        let _ = app.update(Message::SettingsPanelPosition("bottom".to_owned()));
+        let _ = app.update(Message::SettingsSave);
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(app.settings_window, Some(settings_window));
+        assert!(app.config.panel.is_bottom());
+        let shell_text = fs::read_to_string(paths.shell_user()).unwrap();
+        assert!(shell_text.contains("position = \"bottom\""));
+        let error = app
+            .settings
+            .wm_reload_error
+            .as_deref()
+            .expect("reload diagnostic");
+        assert!(
+            error.contains(app.strings.settings_wm_reload_failed),
+            "{error}"
+        );
+        assert!(error.contains("simulated signal failure"), "{error}");
+        assert!(app.settings.save_error.is_none());
+        let _ = app.view(settings_window);
+
+        let _ = app.update(Message::SettingsCancel);
+        assert!(app.settings_window.is_none());
+    }
+
+    /// REQ: FR-SHELL-019 — disk errors keep the window open with an error
+    /// banner, leave existing files unchanged, and do not apply or signal.
+    #[test]
+    fn settings_write_failure_shows_error_and_keeps_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SettingsPaths::for_test_root(dir.path());
+        fs::create_dir_all(&paths.system_dir).unwrap();
+        fs::write(paths.shell_system(), "[panel]\nposition = \"top\"\n").unwrap();
+        fs::create_dir_all(&paths.user_dir).unwrap();
+        fs::write(paths.shell_user(), "[panel]\nposition = \"top\"\n").unwrap();
+        fs::create_dir(paths.wm_user()).unwrap();
+        let mut app = test_app();
+        app.settings_paths = paths.clone();
+        app.outputs.insert(1, output_snapshot(1, "DP-1", (0, 0)));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_hook = calls.clone();
+        app.reload_signal = Arc::new(move || {
+            calls_for_hook.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        let _ = app.update(Message::SessionMenuSettings);
+        let settings_window = app.settings_window.expect("settings window");
+        let _ = app.update(Message::SettingsPanelPosition("bottom".to_owned()));
+        let _ = app.update(Message::SettingsSave);
+
+        assert_eq!(app.settings_window, Some(settings_window));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(!app.config.panel.is_bottom());
+        let error = app.settings.save_error.as_deref().expect("save error");
+        assert!(error.contains(app.strings.settings_save_failed), "{error}");
+        assert_eq!(
+            fs::read_to_string(paths.shell_user()).unwrap(),
+            "[panel]\nposition = \"top\"\n"
+        );
+        let _ = app.view(settings_window);
+    }
+
+    /// REQ: FR-SHELL-011/018 — locking closes the settings window and Settings
+    /// cannot be reopened while locked.
+    #[test]
+    fn settings_window_closed_on_lock() {
+        let mut app = test_app();
+        app.outputs.insert(1, output_snapshot(1, "DP-1", (0, 0)));
+        let _ = app.update(Message::SessionMenuSettings);
+        assert!(app.settings_window.is_some());
+        let _ = app.update(Message::Control(ControlCommand::Lock));
+        assert_eq!(app.lock.phase, LockPhase::Requesting);
+        assert!(app.settings_window.is_none());
+        let _ = app.update(Message::SessionMenuSettings);
+        assert!(app.settings_window.is_none());
     }
 }
