@@ -37,6 +37,15 @@ pub struct ShellStrings {
     pub restart_confirm: &'static str,
     pub shutdown_confirm: &'static str,
     pub suspend_confirm: &'static str,
+    pub lock_title: &'static str,
+    pub lock_authenticating: &'static str,
+    pub lock_unlock: &'static str,
+    pub lock_continue: &'static str,
+    pub lock_failed: &'static str,
+    pub lock_retry_prefix: &'static str,
+    pub lock_retry_suffix: &'static str,
+    pub lock_denied: &'static str,
+    pub lock_password_placeholder: &'static str,
 }
 
 const EN: ShellStrings = ShellStrings {
@@ -61,6 +70,15 @@ const EN: ShellStrings = ShellStrings {
     restart_confirm: "Restart this computer?",
     shutdown_confirm: "Shut down this computer?",
     suspend_confirm: "Suspend this computer?",
+    lock_title: "Locked",
+    lock_authenticating: "Authenticating\u{2026}",
+    lock_unlock: "Unlock",
+    lock_continue: "Continue",
+    lock_failed: "Authentication failed",
+    lock_retry_prefix: "Try again in ",
+    lock_retry_suffix: "s",
+    lock_denied: "Lock request was denied",
+    lock_password_placeholder: "Enter password",
 };
 
 const JA: ShellStrings = ShellStrings {
@@ -85,6 +103,15 @@ const JA: ShellStrings = ShellStrings {
     restart_confirm: "このコンピューターを再起動しますか？",
     shutdown_confirm: "このコンピューターをシャットダウンしますか？",
     suspend_confirm: "このコンピューターをサスペンドしますか？",
+    lock_title: "ロック中",
+    lock_authenticating: "認証しています\u{2026}",
+    lock_unlock: "ロック解除",
+    lock_continue: "続ける",
+    lock_failed: "認証に失敗しました",
+    lock_retry_prefix: "あと ",
+    lock_retry_suffix: " 秒",
+    lock_denied: "ロック要求が拒否されました",
+    lock_password_placeholder: "パスワードを入力",
 };
 
 impl ShellStrings {
@@ -294,6 +321,15 @@ mod tests {
                 strings.restart_confirm,
                 strings.shutdown_confirm,
                 strings.suspend_confirm,
+                strings.lock_title,
+                strings.lock_authenticating,
+                strings.lock_unlock,
+                strings.lock_continue,
+                strings.lock_failed,
+                strings.lock_retry_prefix,
+                strings.lock_retry_suffix,
+                strings.lock_denied,
+                strings.lock_password_placeholder,
             ] {
                 assert!(!value.is_empty());
             }
@@ -303,6 +339,8 @@ mod tests {
         assert_ne!(en.launch_failed, ja.launch_failed);
         assert_ne!(en.session_logout, ja.session_logout);
         assert_ne!(en.shutdown_confirm, ja.shutdown_confirm);
+        assert_ne!(en.lock_unlock, ja.lock_unlock);
+        assert_ne!(en.lock_failed, ja.lock_failed);
     }
 
     /// REQ: FR-SHELL-016 — localized clock/date formatting.
