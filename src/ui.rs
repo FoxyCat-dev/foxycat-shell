@@ -180,6 +180,7 @@ enum ShellKey {
     Escape,
     Previous,
     Next,
+    Activate,
     FocusNext,
     FocusPrevious,
 }
@@ -385,6 +386,10 @@ fn raw_event_filter(
             Key::Named(Named::ArrowDown) => Some(Message::KeyPressed {
                 window,
                 key: ShellKey::Next,
+            }),
+            Key::Named(Named::Enter) | Key::Named(Named::Space) => Some(Message::KeyPressed {
+                window,
+                key: ShellKey::Activate,
             }),
             Key::Named(Named::Tab) => Some(Message::KeyPressed {
                 window,
@@ -671,9 +676,31 @@ fn session_menu_button<'a>(
     tokens: &'a FoxyTheme,
     icon_handle: image_widget::Handle,
     label: String,
+    selected: bool,
     message: Message,
 ) -> Element<'a, Message> {
-    components::icon_menu_row(tokens, icon_handle, 18.0, label, None, false, message).into()
+    components::icon_menu_row(tokens, icon_handle, 18.0, label, None, selected, message).into()
+}
+
+fn session_confirm_style(
+    tokens: &FoxyTheme,
+    primary: bool,
+    focused: bool,
+    status: foxycat_ui::iced::widget::button::Status,
+) -> foxycat_ui::iced::widget::button::Style {
+    let mut base = if primary {
+        style::primary_button(tokens, status)
+    } else {
+        style::secondary_button(tokens, status)
+    };
+    if focused {
+        base.border = Border {
+            color: style::to_iced_color(tokens.colors.focus_ring),
+            width: 2.0,
+            radius: tokens.radii.small.into(),
+        };
+    }
+    base
 }
 
 fn info_banner<'a>(
@@ -822,6 +849,8 @@ impl LauncherState {
 #[derive(Debug, Default)]
 struct SessionMenuState {
     open: bool,
+    selected: usize,
+    confirm_selected: usize,
     confirmation: Option<SessionAction>,
     pending: Option<SessionAction>,
     notice: Option<String>,
@@ -953,6 +982,7 @@ impl ShellApp {
                 if self.settings_window == Some(window) {
                     return match key {
                         ShellKey::Escape => self.close_settings_window(),
+                        ShellKey::Activate => self.save_settings(),
                         ShellKey::FocusNext => operation::focus_next(),
                         ShellKey::FocusPrevious => operation::focus_previous(),
                         _ => Task::none(),
@@ -972,16 +1002,57 @@ impl ShellApp {
                         _ => Task::none(),
                     };
                 }
-                if self.session_menu_window == Some(window)
-                    && self.session_menu.open
-                    && key == ShellKey::Escape
-                {
-                    if self.session_menu.confirmation.take().is_some() {
-                        self.session_menu.notice = None;
-                        self.session_menu.error = None;
+                if self.session_menu_window == Some(window) && self.session_menu.open {
+                    if self.session_menu.pending.is_some() {
                         return Task::none();
                     }
-                    return self.close_session_menu();
+                    if self.session_menu.confirmation.is_some() {
+                        return match key {
+                            ShellKey::Escape => {
+                                self.session_menu.confirmation = None;
+                                self.session_menu.notice = None;
+                                self.session_menu.error = None;
+                                Task::none()
+                            }
+                            ShellKey::Previous
+                            | ShellKey::Next
+                            | ShellKey::FocusNext
+                            | ShellKey::FocusPrevious => {
+                                self.session_menu.confirm_selected =
+                                    1 - self.session_menu.confirm_selected;
+                                Task::none()
+                            }
+                            ShellKey::Activate => {
+                                if self.session_menu.confirm_selected == 1 {
+                                    if let Some(action) = self.session_menu.confirmation.take() {
+                                        self.start_session_action(action)
+                                    } else {
+                                        Task::none()
+                                    }
+                                } else {
+                                    self.session_menu.confirmation = None;
+                                    self.session_menu.notice = None;
+                                    self.session_menu.error = None;
+                                    Task::none()
+                                }
+                            }
+                        };
+                    }
+                    return match key {
+                        ShellKey::Escape => self.close_session_menu(),
+                        ShellKey::Previous | ShellKey::FocusPrevious => {
+                            self.move_session_menu_selection(false);
+                            Task::none()
+                        }
+                        ShellKey::Next | ShellKey::FocusNext => {
+                            self.move_session_menu_selection(true);
+                            Task::none()
+                        }
+                        ShellKey::Activate => self.activate_session_menu_selection(),
+                    };
+                }
+                if self.lock.windows.contains_key(&window) && key == ShellKey::Activate {
+                    return self.submit_lock();
                 }
                 Task::none()
             }
@@ -1021,6 +1092,7 @@ impl ShellApp {
             Message::SessionMenuAction(action) => match action {
                 SessionAction::Logout | SessionAction::Restart | SessionAction::Shutdown => {
                     self.session_menu.confirmation = Some(action);
+                    self.session_menu.confirm_selected = 1;
                     self.session_menu.notice = None;
                     self.session_menu.error = None;
                     Task::none()
@@ -1457,6 +1529,8 @@ impl ShellApp {
             self.close_session_menu()
         } else {
             self.session_menu.open = true;
+            self.session_menu.selected = 0;
+            self.session_menu.confirm_selected = 1;
             self.session_menu.confirmation = None;
             self.session_menu.notice = None;
             self.session_menu.error = None;
@@ -1464,8 +1538,50 @@ impl ShellApp {
         }
     }
 
+    fn move_session_menu_selection(&mut self, forward: bool) {
+        const MENU_ITEMS: usize = 6;
+        let current = self.session_menu.selected.min(MENU_ITEMS - 1);
+        self.session_menu.selected = if forward {
+            (current + 1) % MENU_ITEMS
+        } else {
+            (current + MENU_ITEMS - 1) % MENU_ITEMS
+        };
+    }
+
+    fn activate_session_menu_selection(&mut self) -> Task<Message> {
+        match self.session_menu.selected {
+            0 => self.request_lock(),
+            1 => {
+                self.session_menu.confirmation = Some(SessionAction::Logout);
+                self.session_menu.confirm_selected = 1;
+                self.session_menu.notice = None;
+                self.session_menu.error = None;
+                Task::none()
+            }
+            2 => {
+                self.session_menu.confirmation = Some(SessionAction::Restart);
+                self.session_menu.confirm_selected = 1;
+                self.session_menu.notice = None;
+                self.session_menu.error = None;
+                Task::none()
+            }
+            3 => {
+                self.session_menu.confirmation = Some(SessionAction::Shutdown);
+                self.session_menu.confirm_selected = 1;
+                self.session_menu.notice = None;
+                self.session_menu.error = None;
+                Task::none()
+            }
+            4 => self.start_session_action(SessionAction::Suspend),
+            5 => self.open_settings(),
+            _ => Task::none(),
+        }
+    }
+
     fn close_session_menu(&mut self) -> Task<Message> {
         self.session_menu.open = false;
+        self.session_menu.selected = 0;
+        self.session_menu.confirm_selected = 1;
         self.session_menu.confirmation = None;
         self.session_menu.notice = None;
         self.session_menu.error = None;
@@ -2441,18 +2557,36 @@ impl ShellApp {
                     .size(size_body)
                     .into(),
             );
+            let cancel_tokens = tokens.clone();
             let cancel = components::secondary_button(
                 tokens,
                 strings.session_cancel,
                 Message::SessionMenuCancel,
             )
-            .width(Length::Fill);
+            .width(Length::Fill)
+            .style(move |_, status| {
+                session_confirm_style(
+                    &cancel_tokens,
+                    false,
+                    self.session_menu.confirm_selected == 0,
+                    status,
+                )
+            });
+            let confirm_tokens = tokens.clone();
             let confirm = components::primary_button(
                 tokens,
                 strings.session_confirm,
                 Message::SessionMenuConfirm,
             )
-            .width(Length::Fill);
+            .width(Length::Fill)
+            .style(move |_, status| {
+                session_confirm_style(
+                    &confirm_tokens,
+                    true,
+                    self.session_menu.confirm_selected == 1,
+                    status,
+                )
+            });
             children.push(
                 row![cancel, confirm]
                     .spacing(spacing.small)
@@ -2460,40 +2594,47 @@ impl ShellApp {
                     .into(),
             );
         } else {
+            let selected = self.session_menu.selected;
             children.push(session_menu_button(
                 tokens,
                 icons::icon_handle(&tokens.icons.lock),
                 strings.session_lock.to_owned(),
+                selected == 0,
                 Message::SessionMenuLock,
             ));
             children.push(session_menu_button(
                 tokens,
                 icons::icon_handle(&tokens.icons.logout),
                 strings.session_logout.to_owned(),
+                selected == 1,
                 Message::SessionMenuAction(SessionAction::Logout),
             ));
             children.push(session_menu_button(
                 tokens,
                 icons::icon_handle(&tokens.icons.reboot),
                 strings.session_restart.to_owned(),
+                selected == 2,
                 Message::SessionMenuAction(SessionAction::Restart),
             ));
             children.push(session_menu_button(
                 tokens,
                 icons::icon_handle(&tokens.icons.power),
                 strings.session_shutdown.to_owned(),
+                selected == 3,
                 Message::SessionMenuAction(SessionAction::Shutdown),
             ));
             children.push(session_menu_button(
                 tokens,
                 icons::icon_handle(&tokens.icons.suspend),
                 strings.session_suspend.to_owned(),
+                selected == 4,
                 Message::SessionMenuAction(SessionAction::Suspend),
             ));
             children.push(session_menu_button(
                 tokens,
                 icons::icon_handle(&tokens.icons.settings),
                 strings.session_settings.to_owned(),
+                selected == 5,
                 Message::SessionMenuSettings,
             ));
         }
@@ -3105,6 +3246,57 @@ mod tests {
         });
         assert!(!app.session_menu.open);
         assert!(app.session_menu_window.is_none());
+
+        // REQ: FR-SHELL-017 — session menu list supports arrow navigation and
+        // Enter activation, and confirmation dialogs toggle/confirm by keyboard.
+        let _ = app.update(Message::SessionMenuRequested);
+        let menu_window = app.session_menu_window.expect("session menu surface");
+        assert_eq!(app.session_menu.selected, 0);
+        let _ = app.update(Message::KeyPressed {
+            window: menu_window,
+            key: ShellKey::Next,
+        });
+        assert_eq!(app.session_menu.selected, 1);
+        let _ = app.update(Message::KeyPressed {
+            window: menu_window,
+            key: ShellKey::Previous,
+        });
+        assert_eq!(app.session_menu.selected, 0);
+        let _ = app.update(Message::KeyPressed {
+            window: menu_window,
+            key: ShellKey::Previous,
+        });
+        assert_eq!(app.session_menu.selected, 5);
+        let _ = app.update(Message::KeyPressed {
+            window: menu_window,
+            key: ShellKey::Next,
+        });
+        assert_eq!(app.session_menu.selected, 0);
+        let _ = app.update(Message::KeyPressed {
+            window: menu_window,
+            key: ShellKey::Next,
+        });
+        let _ = app.update(Message::KeyPressed {
+            window: menu_window,
+            key: ShellKey::Activate,
+        });
+        assert_eq!(app.session_menu.confirmation, Some(SessionAction::Logout));
+        assert_eq!(app.session_menu.confirm_selected, 1);
+        let _ = app.update(Message::KeyPressed {
+            window: menu_window,
+            key: ShellKey::FocusNext,
+        });
+        assert_eq!(app.session_menu.confirm_selected, 0);
+        let _ = app.update(Message::KeyPressed {
+            window: menu_window,
+            key: ShellKey::Activate,
+        });
+        assert_eq!(app.session_menu.confirmation, None);
+        let _ = app.update(Message::KeyPressed {
+            window: menu_window,
+            key: ShellKey::Escape,
+        });
+        assert!(!app.session_menu.open);
     }
 
     /// REQ: FR-SHELL-011/012/014 — lock requests dismiss overlays, send the
