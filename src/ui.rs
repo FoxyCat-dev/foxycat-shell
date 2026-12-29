@@ -15,6 +15,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use components::ActionButtonOptions;
 use foxycat_ui::iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use foxycat_ui::iced::futures::{StreamExt, stream::BoxStream};
 use foxycat_ui::iced::keyboard::{Event as KeyboardEvent, Key, key::Named};
@@ -680,27 +681,6 @@ fn session_menu_button<'a>(
     message: Message,
 ) -> Element<'a, Message> {
     components::icon_menu_row(tokens, icon_handle, 18.0, label, None, selected, message).into()
-}
-
-fn session_confirm_style(
-    tokens: &FoxyTheme,
-    primary: bool,
-    focused: bool,
-    status: foxycat_ui::iced::widget::button::Status,
-) -> foxycat_ui::iced::widget::button::Style {
-    let mut base = if primary {
-        style::primary_button(tokens, status)
-    } else {
-        style::secondary_button(tokens, status)
-    };
-    if focused {
-        base.border = Border {
-            color: style::to_iced_color(tokens.colors.focus_ring),
-            width: 2.0,
-            radius: tokens.radii.small.into(),
-        };
-    }
-    base
 }
 
 fn info_banner<'a>(
@@ -2557,36 +2537,20 @@ impl ShellApp {
                     .size(size_body)
                     .into(),
             );
-            let cancel_tokens = tokens.clone();
-            let cancel = components::secondary_button(
+            let cancel = components::action_button(
                 tokens,
-                strings.session_cancel,
+                text(strings.session_cancel).size(size_body),
                 Message::SessionMenuCancel,
+                ActionButtonOptions::secondary().focused(self.session_menu.confirm_selected == 0),
             )
-            .width(Length::Fill)
-            .style(move |_, status| {
-                session_confirm_style(
-                    &cancel_tokens,
-                    false,
-                    self.session_menu.confirm_selected == 0,
-                    status,
-                )
-            });
-            let confirm_tokens = tokens.clone();
-            let confirm = components::primary_button(
+            .width(Length::Fill);
+            let confirm = components::action_button(
                 tokens,
-                strings.session_confirm,
+                text(strings.session_confirm).size(size_body),
                 Message::SessionMenuConfirm,
+                ActionButtonOptions::primary().focused(self.session_menu.confirm_selected == 1),
             )
-            .width(Length::Fill)
-            .style(move |_, status| {
-                session_confirm_style(
-                    &confirm_tokens,
-                    true,
-                    self.session_menu.confirm_selected == 1,
-                    status,
-                )
-            });
+            .width(Length::Fill);
             children.push(
                 row![cancel, confirm]
                     .spacing(spacing.small)
