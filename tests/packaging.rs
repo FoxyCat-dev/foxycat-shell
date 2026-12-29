@@ -60,11 +60,20 @@ fn dependency_audit_and_install_target() {
     assert!(pam_file.contains("account"));
     assert!(pam_file.contains("system-auth"));
 
+    // REQ: FR-SHELL-021 — GSettings schema override defaulting CSD buttons
+    // to minimize/maximize/close.
+    let schema_override =
+        fs::read_to_string(repo_path("packaging/90_foxycat.gschema.override")).unwrap();
+    assert!(schema_override.contains("[org.gnome.desktop.wm.preferences]"));
+    assert!(schema_override.contains("button-layout='icon:minimize,maximize,close'"));
+
     let makefile = fs::read_to_string(repo_path("Makefile")).unwrap();
     assert!(makefile.contains("target/release/foxycat-shell"));
     assert!(makefile.contains("$(BINDIR)/foxycat-shell"));
     assert!(makefile.contains("packaging/foxycat-lock.pam"));
     assert!(makefile.contains("$(PAM_DIR)/foxycat-lock"));
+    assert!(makefile.contains("packaging/90_foxycat.gschema.override"));
+    assert!(makefile.contains("$(GSETTINGS_SCHEMA_DIR)/90_foxycat.gschema.override"));
     let has_make = Command::new("make")
         .arg("--version")
         .stdout(Stdio::null())
@@ -88,6 +97,14 @@ fn dependency_audit_and_install_target() {
         let installed_pam = temp.path().join("etc/pam.d/foxycat-lock");
         assert!(installed_pam.is_file());
         assert_eq!(fs::read_to_string(&installed_pam).unwrap(), pam_file);
+        let installed_schema = temp
+            .path()
+            .join("usr/share/glib-2.0/schemas/90_foxycat.gschema.override");
+        assert!(installed_schema.is_file());
+        assert_eq!(
+            fs::read_to_string(&installed_schema).unwrap(),
+            schema_override
+        );
 
         let dry_run = Command::new("make")
             .arg("-n")
@@ -105,4 +122,128 @@ fn dependency_audit_and_install_target() {
             "unexpected install plan:\n{commands}"
         );
     }
+}
+
+/// REQ: FR-SHELL-021 — compile the schema override with the system desktop
+/// schema in an isolated GSettings environment and verify the default button
+/// layout while preserving explicit user values.
+#[test]
+fn gtk_button_layout_schema_default_and_user_precedence() {
+    if Command::new("glib-compile-schemas")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_err()
+    {
+        eprintln!("skipping GSettings schema check: glib-compile-schemas unavailable");
+        return;
+    }
+    if Command::new("gsettings")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_err()
+    {
+        eprintln!("skipping GSettings schema check: gsettings unavailable");
+        return;
+    }
+    let system_schemas = std::env::var_os("GSETTINGS_SCHEMA_DIR")
+        .map(PathBuf::from)
+        .filter(|path| {
+            path.join("org.gnome.desktop.wm.preferences.gschema.xml")
+                .is_file()
+        })
+        .unwrap_or_else(|| Path::new("/usr/share/glib-2.0/schemas").to_path_buf());
+    let base_schema = system_schemas.join("org.gnome.desktop.wm.preferences.gschema.xml");
+    if !base_schema.is_file() {
+        eprintln!(
+            "skipping GSettings schema check: schema source not found at {}",
+            base_schema.display()
+        );
+        return;
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let schemas = temp.path().join("schemas");
+    fs::create_dir_all(&schemas).unwrap();
+    for entry in fs::read_dir(&system_schemas).unwrap().flatten() {
+        let path = entry.path();
+        let is_schema = path
+            .extension()
+            .is_some_and(|ext| ext == "xml" || ext == "override");
+        if is_schema && path.is_file() {
+            let name = entry.file_name();
+            if name != "90_foxycat.gschema.override" {
+                fs::copy(&path, schemas.join(name)).unwrap();
+            }
+        }
+    }
+    let override_source =
+        fs::read_to_string(repo_path("packaging/90_foxycat.gschema.override")).unwrap();
+    fs::write(schemas.join("90_foxycat.gschema.override"), override_source).unwrap();
+
+    let compile = Command::new("glib-compile-schemas")
+        .arg(&schemas)
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "glib-compile-schemas failed: {}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let config = temp.path().join("config");
+    fs::create_dir_all(&config).unwrap();
+    let get_layout = |backend: &str| {
+        Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.wm.preferences", "button-layout"])
+            .env("XDG_CONFIG_HOME", &config)
+            .env("GSETTINGS_SCHEMA_DIR", &schemas)
+            .env("GSETTINGS_BACKEND", backend)
+            .output()
+            .unwrap()
+    };
+    let default_output = get_layout("memory");
+    assert!(
+        default_output.status.success(),
+        "gsettings get failed: {}",
+        String::from_utf8_lossy(&default_output.stderr)
+    );
+    let default_text = String::from_utf8_lossy(&default_output.stdout);
+    assert!(
+        default_text.contains("icon:minimize,maximize,close"),
+        "unexpected schema default button-layout: {default_text}"
+    );
+
+    // An explicit user value must win over the packaged schema default.
+    let set_user = Command::new("gsettings")
+        .args([
+            "set",
+            "org.gnome.desktop.wm.preferences",
+            "button-layout",
+            "'appmenu:close'",
+        ])
+        .env("XDG_CONFIG_HOME", &config)
+        .env("GSETTINGS_SCHEMA_DIR", &schemas)
+        .env("GSETTINGS_BACKEND", "keyfile")
+        .output()
+        .unwrap();
+    assert!(
+        set_user.status.success(),
+        "gsettings set failed: {}",
+        String::from_utf8_lossy(&set_user.stderr)
+    );
+    let user_output = get_layout("keyfile");
+    assert!(
+        user_output.status.success(),
+        "gsettings get failed: {}",
+        String::from_utf8_lossy(&user_output.stderr)
+    );
+    let user_text = String::from_utf8_lossy(&user_output.stdout);
+    assert!(
+        user_text.contains("appmenu:close"),
+        "explicit user value did not take precedence: {user_text}"
+    );
 }
