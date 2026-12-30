@@ -7,11 +7,16 @@
 //! and iced/`foxycat-ui` background, panel, launcher, toast, menu, lock, and
 //! simple settings window UI.
 
+pub mod audio;
+pub mod bluetooth;
+pub mod brightness;
 pub mod config;
 pub mod control;
+pub mod desktop_icons;
 pub mod launcher;
 pub mod locale;
 pub mod logind;
+pub mod network;
 pub mod notifications;
 pub mod pam;
 pub mod settings;

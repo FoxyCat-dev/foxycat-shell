@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 pub struct ShellConfig {
     pub background: BackgroundConfig,
     pub panel: PanelConfig,
+    pub dock: DockConfig,
+    pub desktop: DesktopConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -49,6 +51,37 @@ impl PanelConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockConfig {
+    /// Auto-hiding bottom-edge dock enabled (default true).
+    pub enabled: bool,
+    /// Desktop file IDs appended after built-in dock entries.
+    pub pinned: Vec<String>,
+}
+
+impl Default for DockConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            pinned: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DesktopConfig {
+    /// Show desktop directory entries on the primary output.
+    pub show_icons: bool,
+}
+
+impl Default for DesktopConfig {
+    fn default() -> Self {
+        Self { show_icons: true }
+    }
+}
+
 impl ConfigSchema for ShellConfig {
     const COMPONENT: Component = Component::Shell;
 
@@ -59,6 +92,17 @@ impl ConfigSchema for ShellConfig {
                 "panel.position",
                 "must be \"top\" or \"bottom\"",
             ));
+        }
+        for (index, desktop_id) in self.dock.pinned.iter().enumerate() {
+            if desktop_id.trim().is_empty()
+                || desktop_id != desktop_id.trim()
+                || desktop_id.chars().any(char::is_control)
+            {
+                issues.push(Constraint::error(
+                    format!("dock.pinned[{index}]"),
+                    "must be a non-empty desktop file ID without control characters",
+                ));
+            }
         }
         if let Some(image) = &self.background.image {
             if !image.is_absolute() {
@@ -138,6 +182,9 @@ mod tests {
         assert_eq!(loaded.config.panel.position, "top");
         assert!(!loaded.config.panel.is_bottom());
         assert_eq!(loaded.config.background.image, None);
+        assert!(loaded.config.dock.enabled);
+        assert!(loaded.config.dock.pinned.is_empty());
+        assert!(loaded.config.desktop.show_icons);
         assert!(!loaded.has_errors());
         assert!(loaded.diagnostics.is_empty());
     }
@@ -201,6 +248,39 @@ mod tests {
             diagnostic.severity == Severity::Error
                 && diagnostic.key_path.as_deref() == Some("background.image")
         }));
+    }
+
+    /// REQ: FR-SHELL-015, FR-SHELL-022/023 — dock/desktop config keys load and
+    /// invalid pinned entries fall back to defaults with a diagnostic.
+    #[test]
+    fn dock_and_desktop_config_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            &root.join("etc/shell.toml"),
+            "[dock]\nenabled = false\npinned = [\"firefox.desktop\", \"foxycat-files.desktop\"]\n[desktop]\nshow_icons = false\n",
+        );
+        let loaded = load_shell_config_from(&options(root));
+        assert!(!loaded.has_errors());
+        assert!(!loaded.config.dock.enabled);
+        assert_eq!(
+            loaded.config.dock.pinned,
+            vec![
+                "firefox.desktop".to_owned(),
+                "foxycat-files.desktop".to_owned()
+            ]
+        );
+        assert!(!loaded.config.desktop.show_icons);
+
+        fs::write(root.join("etc/shell.toml"), "[dock]\npinned = [\" \"]\n").unwrap();
+        let loaded = load_shell_config_from(&options(root));
+        assert!(loaded.has_errors());
+        assert_eq!(loaded.config, ShellConfig::default());
+        assert!(
+            loaded
+                .errors()
+                .any(|diagnostic| { diagnostic.key_path.as_deref() == Some("dock.pinned[0]") })
+        );
     }
 
     /// REQ: FR-SHELL-003, FR-SHELL-015 — a missing/invalid background file

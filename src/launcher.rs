@@ -74,9 +74,25 @@ pub fn spawn_application(app: &Application) -> Result<(), String> {
     if let Some(cwd) = &spec.cwd {
         command.current_dir(cwd);
     }
+    spawn_reaped(command, &spec.program)
+}
+
+/// Launches an arbitrary first-party program with direct argv (no shell) and
+/// reaps it on a helper thread.
+pub fn spawn_program(program: &str, args: &[&str]) -> Result<(), String> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    spawn_reaped(command, program)
+}
+
+fn spawn_reaped(mut command: Command, program: &str) -> Result<(), String> {
     let mut child = command
         .spawn()
-        .map_err(|error| format!("failed to launch {}: {error}", spec.program))?;
+        .map_err(|error| format!("failed to launch {program}: {error}"))?;
     let _ = std::thread::Builder::new()
         .name("foxycat-shell-child-wait".to_owned())
         .spawn(move || {
@@ -214,6 +230,48 @@ pub fn discover_applications(
     }
     sort_applications(&mut applications);
     applications
+}
+
+/// Parses one `.desktop` file as a desktop shortcut (used by desktop icons).
+/// Hidden/non-Application entries and entries without a usable `Name`/`Exec`
+/// are rejected; `NoDisplay` and `OnlyShowIn` restrictions are intentionally
+/// ignored because the user explicitly placed the shortcut on the desktop.
+pub fn load_desktop_application(
+    path: &Path,
+    desktop_id: String,
+    locale: Locale,
+) -> Option<Application> {
+    let text = fs::read_to_string(path).ok()?;
+    let parsed = parse_entry(&text, locale);
+    if parsed.hidden {
+        return None;
+    }
+    let name = parsed.name.filter(|name| !name.trim().is_empty())?;
+    let exec_raw = parsed.exec?;
+    let exec = parse_exec(&exec_raw);
+    if exec.is_empty() {
+        return None;
+    }
+    let path_var = std::env::var("PATH").unwrap_or_default();
+    if let Some(try_exec) = parsed.try_exec
+        && !try_exec.is_empty()
+        && !resolve_try_exec(&try_exec, &path_var)
+    {
+        return None;
+    }
+    Some(Application {
+        desktop_id,
+        name: name.trim().to_owned(),
+        comment: parsed
+            .comment
+            .filter(|comment| !comment.trim().is_empty())
+            .map(|comment| comment.trim().to_owned()),
+        keywords: parsed.keywords.unwrap_or_default(),
+        exec,
+        icon: parsed.icon.filter(|icon| !icon.trim().is_empty()),
+        terminal: parsed.terminal,
+        path: parsed.path,
+    })
 }
 
 /// Discovers applications using the process environment.

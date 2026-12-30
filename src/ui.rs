@@ -10,25 +10,30 @@
 //! applications, support keyboard navigation, and launch applications without
 //! a shell.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use components::ActionButtonOptions;
 use foxycat_ui::iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use foxycat_ui::iced::futures::{StreamExt, stream::BoxStream};
 use foxycat_ui::iced::keyboard::{Event as KeyboardEvent, Key, key::Named};
 use foxycat_ui::iced::widget::operation;
+use foxycat_ui::iced::widget::slider::{
+    Handle as SliderHandle, HandleShape as SliderHandleShape, Rail as SliderRail,
+    Style as SliderStyle,
+};
 use foxycat_ui::iced::widget::{
-    Space, button, column, container, image as image_widget, mouse_area, row, scrollable, stack,
-    text,
+    Space, button, column, container, image as image_widget, mouse_area, row, scrollable, slider,
+    stack, text,
 };
 use foxycat_ui::iced::{
     self, Alignment, Background, Border, Color, ContentFit, Element, Length, Subscription, Task,
     Theme, window,
 };
-use foxycat_ui::outputs::logical_position;
+use foxycat_ui::outputs::{logical_position, logical_size};
 use foxycat_ui::shell::{
     Anchor, ExWlSettings, ExWlShellCustomAction, ExWlShellCustomActionWithId,
     IcedXdgWindowSettings, KeyboardInteractivity, Layer, LayerShellSettings, LayerSize, Margin,
@@ -39,14 +44,24 @@ use foxycat_ui::theme::{Color as TokenColor, Theme as FoxyTheme};
 use foxycat_ui::{components, icons, style, surfaces};
 use tracing::{debug, info, warn};
 
+use crate::audio::{AudioCommand, AudioSnapshot, spawn_audio_service};
+use crate::bluetooth::{
+    AgentBroker, AgentPromptKind, AgentReply, BluetoothCommand, BluetoothEvent,
+    BluetoothNoticeKind, BluetoothPrompt, BluetoothSnapshot, spawn_bluetooth_service,
+};
+use crate::brightness::spawn_brightness_step;
 use crate::config::{ShellConfig, load_shell_config, load_shell_config_from_dirs};
 use crate::control::{ControlCommand, spawn_control_service};
+use crate::desktop_icons::{
+    DesktopIcon, DesktopIconKind, open_desktop_icon, spawn_desktop_icon_service,
+};
 use crate::launcher::{
     Application, discover_applications_from_env, resolve_icon_path_from_env, search_applications,
-    spawn_application,
+    spawn_application, spawn_program,
 };
 use crate::locale::{DateSnapshot, Locale, ShellStrings, now_datetime};
 use crate::logind::{SessionAction, SessionActionResult, spawn_action as spawn_session_action};
+use crate::network::{NetworkCommand, NetworkSnapshot, spawn_network_service};
 use crate::notifications::{NotificationHub, NotificationView, spawn_notification_service};
 use crate::pam::{
     PamOutcome, PamPrompt, PamPromptEvent, PamReply, PamResultEvent, backoff_seconds, current_user,
@@ -68,6 +83,21 @@ pub const SETTINGS_APP_ID: &str = "foxycat-settings";
 const SETTINGS_WIDTH: u32 = 760;
 const SETTINGS_HEIGHT: u32 = 560;
 const SETTINGS_LABEL_WIDTH: f32 = 260.0;
+const DOCK_HEIGHT: f32 = 80.0;
+const DOCK_REVEAL_STRIP: f32 = 4.0;
+const DOCK_ICON_SIZE: f32 = 40.0;
+const DOCK_ITEM_WIDTH: f32 = 52.0;
+const DOCK_PADDING: f32 = 14.0;
+const DOCK_SLIDE_FRAMES: usize = 10;
+const DOCK_SLIDE_INTERVAL: Duration = Duration::from_millis(16);
+const DOCK_HIDE_DELAY: Duration = Duration::from_millis(300);
+const QUICK_PANEL_WIDTH: u32 = 420;
+const QUICK_PANEL_HEIGHT_WIFI: u32 = 560;
+const QUICK_PANEL_HEIGHT_BLUETOOTH: u32 = 560;
+const QUICK_PANEL_HEIGHT_VOLUME: u32 = 250;
+const DESKTOP_ICON_SIZE: f32 = 48.0;
+const DESKTOP_CELL_WIDTH: f32 = 96.0;
+const DESKTOP_DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 type ReloadSignal = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 
@@ -86,11 +116,12 @@ impl<T> Hash for ChannelSlot<T> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct OutputSnapshot {
     id: u32,
     name: Option<String>,
     logical_position: (i32, i32),
+    logical_size: (i32, i32),
 }
 
 impl OutputSnapshot {
@@ -99,7 +130,12 @@ impl OutputSnapshot {
             id: info.id,
             name: info.name.clone(),
             logical_position: logical_position(info).unwrap_or((0, 0)),
+            logical_size: logical_size(info).unwrap_or((1280, 720)),
         }
+    }
+
+    fn width(&self) -> u32 {
+        self.logical_size.0.max(1) as u32
     }
 }
 
@@ -157,11 +193,76 @@ impl LockState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DockEntryKind {
+    Terminal,
+    Files,
+    Settings,
+    Application(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuickPanelKind {
+    Wifi,
+    Bluetooth,
+    Volume,
+}
+
+impl QuickPanelKind {
+    fn height(self) -> u32 {
+        match self {
+            Self::Wifi => QUICK_PANEL_HEIGHT_WIFI,
+            Self::Bluetooth => QUICK_PANEL_HEIGHT_BLUETOOTH,
+            Self::Volume => QUICK_PANEL_HEIGHT_VOLUME,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DockTickKind {
+    SlideUp,
+    SlideDown,
+    Hide,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DockTick {
+    generation: u64,
+    kind: DockTickKind,
+}
+
+#[derive(Debug, Default)]
+struct DockState {
+    hovered: bool,
+    progress: f32,
+    slide_generation: u64,
+    hide_generation: u64,
+}
+
+struct WifiJoinState {
+    ssid: String,
+    secured: bool,
+    password: String,
+}
+
+impl std::fmt::Debug for WifiJoinState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WifiJoinState")
+            .field("ssid", &self.ssid)
+            .field("secured", &self.secured)
+            .field("password", &"***")
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WindowRole {
     Background {
         output_id: u32,
     },
     Panel {
+        output_id: u32,
+    },
+    Dock {
         output_id: u32,
     },
     Launcher {
@@ -173,6 +274,10 @@ enum WindowRole {
     },
     SessionMenu {
         output_id: u32,
+    },
+    QuickPanel {
+        output_id: u32,
+        kind: QuickPanelKind,
     },
 }
 
@@ -255,6 +360,38 @@ enum Message {
     },
     SettingsSave,
     SettingsCancel,
+    DesktopIcons(Vec<DesktopIcon>),
+    DesktopIconClicked(usize),
+    DockEntryActivated(usize),
+    DockPointerEntered,
+    DockPointerLeft,
+    DockTick(DockTick),
+    DockMargin {
+        window: window::Id,
+        margin: Margin,
+    },
+    Network(NetworkSnapshot),
+    QuickPanelRequested(QuickPanelKind),
+    CloseQuickPanel,
+    WifiToggle,
+    WifiScan,
+    WifiDisconnect,
+    WifiNetworkClicked(usize),
+    WifiPasswordChanged(String),
+    WifiJoinSubmit,
+    WifiJoinCancel,
+    Bluetooth(BluetoothEvent),
+    BluetoothTogglePower,
+    BluetoothToggleScan,
+    BluetoothDeviceClicked(usize),
+    BluetoothPromptInputChanged(String),
+    BluetoothAgentConfirm,
+    BluetoothAgentSubmit,
+    BluetoothAgentCancel,
+    Audio(AudioSnapshot),
+    VolumeSliderChanged(f32),
+    VolumeSliderReleased,
+    VolumeMuteToggle,
 }
 
 impl TryInto<ExWlShellCustomActionWithId> for Message {
@@ -277,6 +414,10 @@ impl TryInto<ExWlShellCustomActionWithId> for Message {
             Self::UnlockAction => Ok(ExWlShellCustomActionWithId::new(
                 None,
                 ExWlShellCustomAction::UnLock,
+            )),
+            Self::DockMargin { window, margin } => Ok(ExWlShellCustomActionWithId::new(
+                Some(window),
+                ExWlShellCustomAction::MarginChange(margin),
             )),
             other => Err(other),
         }
@@ -367,6 +508,86 @@ fn lock_tick_stream(slot: &ChannelSlot<u64>) -> BoxStream<'static, Message> {
         Some((Message::LockTick { generation }, Some(receiver)))
     })
     .boxed()
+}
+
+fn dock_tick_stream(slot: &ChannelSlot<DockTick>) -> BoxStream<'static, Message> {
+    let receiver = slot.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+    futures::stream::unfold(receiver, |receiver| async move {
+        let mut receiver = receiver?;
+        let tick = receiver.next().await?;
+        Some((Message::DockTick(tick), Some(receiver)))
+    })
+    .boxed()
+}
+
+fn desktop_icon_stream(slot: &ChannelSlot<Vec<DesktopIcon>>) -> BoxStream<'static, Message> {
+    let receiver = slot.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+    futures::stream::unfold(receiver, |receiver| async move {
+        let mut receiver = receiver?;
+        let icons = receiver.next().await?;
+        Some((Message::DesktopIcons(icons), Some(receiver)))
+    })
+    .boxed()
+}
+
+fn network_stream(slot: &ChannelSlot<NetworkSnapshot>) -> BoxStream<'static, Message> {
+    let receiver = slot.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+    futures::stream::unfold(receiver, |receiver| async move {
+        let mut receiver = receiver?;
+        let snapshot = receiver.next().await?;
+        Some((Message::Network(snapshot), Some(receiver)))
+    })
+    .boxed()
+}
+
+fn bluetooth_stream(slot: &ChannelSlot<BluetoothEvent>) -> BoxStream<'static, Message> {
+    let receiver = slot.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+    futures::stream::unfold(receiver, |receiver| async move {
+        let mut receiver = receiver?;
+        let event = receiver.next().await?;
+        Some((Message::Bluetooth(event), Some(receiver)))
+    })
+    .boxed()
+}
+
+fn audio_stream(slot: &ChannelSlot<AudioSnapshot>) -> BoxStream<'static, Message> {
+    let receiver = slot.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+    futures::stream::unfold(receiver, |receiver| async move {
+        let mut receiver = receiver?;
+        let snapshot = receiver.next().await?;
+        Some((Message::Audio(snapshot), Some(receiver)))
+    })
+    .boxed()
+}
+
+fn resolve_dock_entries(config: &ShellConfig, applications: &[Application]) -> Vec<DockEntryKind> {
+    let mut entries = vec![
+        DockEntryKind::Terminal,
+        DockEntryKind::Files,
+        DockEntryKind::Settings,
+    ];
+    let mut seen: HashSet<&str> = HashSet::new();
+    for desktop_id in &config.dock.pinned {
+        if !seen.insert(desktop_id.as_str()) {
+            continue;
+        }
+        match applications
+            .iter()
+            .position(|application| application.desktop_id == *desktop_id)
+        {
+            Some(index) => entries.push(DockEntryKind::Application(index)),
+            None => warn!(%desktop_id, "pinned dock application was not found; skipping"),
+        }
+    }
+    entries
+}
+
+fn cancel_agent_reply(kind: &AgentPromptKind) -> AgentReply {
+    match kind {
+        AgentPromptKind::Confirm { .. } => AgentReply::Confirm(false),
+        AgentPromptKind::Passkey => AgentReply::Passkey(None),
+        AgentPromptKind::PinCode => AgentReply::PinCode(None),
+    }
 }
 
 fn raw_event_filter(
@@ -566,6 +787,75 @@ fn panel_button_style(tokens: &FoxyTheme, active: bool, status: button::Status) 
     }
 }
 
+fn desktop_icon_style(tokens: &FoxyTheme, selected: bool, status: button::Status) -> button::Style {
+    let colors = &tokens.colors;
+    let base = colors.surface;
+    let ink = colors.text;
+    let background = match (selected, status) {
+        (true, button::Status::Active) => Some(Background::Color(style::to_iced_color(
+            style::mix(base, colors.secondary, 0.30),
+        ))),
+        (true, button::Status::Hovered) => Some(Background::Color(style::to_iced_color(
+            style::mix(base, colors.secondary, 0.38),
+        ))),
+        (true, button::Status::Pressed) => Some(Background::Color(style::to_iced_color(
+            style::mix(base, colors.secondary, 0.46),
+        ))),
+        (true, button::Status::Disabled) => None,
+        (false, button::Status::Hovered) => Some(Background::Color(style::to_iced_color(
+            style::mix(base, ink, 0.10),
+        ))),
+        (false, button::Status::Pressed) => Some(Background::Color(style::to_iced_color(
+            style::mix(base, ink, 0.16),
+        ))),
+        (false, button::Status::Active | button::Status::Disabled) => None,
+    };
+    button::Style {
+        background,
+        text_color: style::to_iced_color(ink),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: tokens.radii.small.into(),
+        },
+        ..Default::default()
+    }
+}
+
+fn volume_slider_style(
+    tokens: &FoxyTheme,
+    status: foxycat_ui::iced::widget::slider::Status,
+) -> SliderStyle {
+    use foxycat_ui::iced::widget::slider::Status as SliderStatus;
+    let colors = &tokens.colors;
+    let accent = match status {
+        SliderStatus::Active => colors.primary,
+        SliderStatus::Hovered => style::mix(colors.primary, colors.text, 0.15),
+        SliderStatus::Dragged => style::mix(colors.primary, colors.text, 0.28),
+    };
+    let rail_color = style::mix(colors.surface, colors.border, 0.55);
+    SliderStyle {
+        rail: SliderRail {
+            backgrounds: (
+                Background::Color(style::to_iced_color(accent)),
+                Background::Color(style::to_iced_color(rail_color)),
+            ),
+            width: 4.0,
+            border: Border {
+                color: Color::TRANSPARENT,
+                width: 0.0,
+                radius: 2.0.into(),
+            },
+        },
+        handle: SliderHandle {
+            shape: SliderHandleShape::Circle { radius: 7.0 },
+            background: Background::Color(style::to_iced_color(accent)),
+            border_width: 0.0,
+            border_color: Color::TRANSPARENT,
+        },
+    }
+}
+
 pub fn truncate_title(title: &str, max_chars: usize) -> String {
     if title.chars().count() <= max_chars {
         return title.to_owned();
@@ -575,13 +865,21 @@ pub fn truncate_title(title: &str, max_chars: usize) -> String {
     truncated
 }
 
-fn application_icon(app: &Application, tokens: &FoxyTheme) -> image_widget::Handle {
+fn application_icon_sized(
+    app: &Application,
+    tokens: &FoxyTheme,
+    size_px: u16,
+) -> image_widget::Handle {
     if let Some(path) = resolve_icon_path_from_env(app.icon.as_deref())
         && image::image_dimensions(&path).is_ok()
     {
         return image_widget::Handle::from_path(path);
     }
-    icons::icon_handle(&tokens.icons.launcher)
+    icons::icon_handle_sized(&tokens.icons.launcher, size_px)
+}
+
+fn application_icon(app: &Application, tokens: &FoxyTheme) -> image_widget::Handle {
+    application_icon_sized(app, tokens, 24)
 }
 
 fn notification_icon(app_icon: &str, tokens: &FoxyTheme) -> image_widget::Handle {
@@ -625,13 +923,16 @@ fn notification_overlay_settings(
 fn corner_overlay_settings(
     tokens: &FoxyTheme,
     panel_bottom: bool,
-    panel_height: u32,
+    _panel_height: u32,
     primary_output: u32,
     width: u32,
     height: u32,
     keyboard_interactivity: KeyboardInteractivity,
 ) -> NewLayerShellSettings {
-    let offset = panel_height as i32 + tokens.spacing.small.ceil() as i32;
+    // Layer-shell surfaces without an exclusive zone are placed inside the
+    // output's non-exclusive zone (already below/above the panel), so only a
+    // small gap is needed here rather than adding the panel height again.
+    let offset = tokens.spacing.small.ceil() as i32;
     let anchor = if panel_bottom {
         Anchor::Bottom | Anchor::Right
     } else {
@@ -802,6 +1103,11 @@ fn keybinding_action_label(strings: ShellStrings, action: &str) -> &'static str 
         "snap_right" => strings.keybinding_snap_right,
         "toggle_maximize" => strings.keybinding_toggle_maximize,
         "restore_or_minimize" => strings.keybinding_restore_or_minimize,
+        "volume_down" => strings.keybinding_volume_down,
+        "volume_up" => strings.keybinding_volume_up,
+        "volume_mute" => strings.keybinding_volume_mute,
+        "brightness_down" => strings.keybinding_brightness_down,
+        "brightness_up" => strings.keybinding_brightness_up,
         _ => strings.settings_keybindings_heading,
     }
 }
@@ -844,6 +1150,7 @@ struct ShellApp {
     strings: ShellStrings,
     config: ShellConfig,
     applications: Vec<Application>,
+    dock_entries: Vec<DockEntryKind>,
     launcher: LauncherState,
     wm_state: ShellState,
     wm_commands: UnboundedSender<WmIpcCommand>,
@@ -872,12 +1179,41 @@ struct ShellApp {
     notification_windows: Vec<(u32, window::Id)>,
     session_menu_window: Option<window::Id>,
     session_menu: SessionMenuState,
+    quick_panel: Option<QuickPanelKind>,
+    quick_panel_window: Option<window::Id>,
+    wifi_join: Option<WifiJoinState>,
+    wifi_password_input_id: iced::widget::Id,
+    bluetooth_prompt: Option<BluetoothPrompt>,
+    bluetooth_prompt_input: String,
+    bluetooth_prompt_error: Option<String>,
+    bluetooth_notice: Option<BluetoothNoticeKind>,
+    bluetooth_prompt_input_id: iced::widget::Id,
+    volume_slider: f32,
+    dock: DockState,
+    dock_margin: Option<Margin>,
+    dock_tick_tx: UnboundedSender<DockTick>,
+    dock_tick_slot: ChannelSlot<DockTick>,
+    desktop_icons: Vec<DesktopIcon>,
+    desktop_icon_slot: ChannelSlot<Vec<DesktopIcon>>,
+    desktop_selected: Option<usize>,
+    desktop_last_click: Option<(usize, Instant)>,
+    network_tx: Sender<NetworkCommand>,
+    network_snapshot: NetworkSnapshot,
+    network_slot: ChannelSlot<NetworkSnapshot>,
+    bluetooth_tx: Sender<BluetoothCommand>,
+    bluetooth_snapshot: BluetoothSnapshot,
+    bluetooth_slot: ChannelSlot<BluetoothEvent>,
+    bluetooth_broker: AgentBroker,
+    audio_tx: Sender<AudioCommand>,
+    audio_snapshot: AudioSnapshot,
+    audio_slot: ChannelSlot<AudioSnapshot>,
     clock: DateSnapshot,
     launcher_input_id: iced::widget::Id,
     settings_paths: SettingsPaths,
     settings_window: Option<window::Id>,
     settings: SettingsWindowState,
     reload_signal: ReloadSignal,
+    brightness_step: Arc<dyn Fn(i32) + Send + Sync>,
 }
 
 impl ShellApp {
@@ -894,12 +1230,19 @@ impl ShellApp {
             Subscription::run_with(self.pam_prompt_slot.clone(), pam_prompt_stream),
             Subscription::run_with(self.pam_result_slot.clone(), pam_result_stream),
             Subscription::run_with(self.lock_tick_slot.clone(), lock_tick_stream),
+            Subscription::run_with(self.dock_tick_slot.clone(), dock_tick_stream),
+            Subscription::run_with(self.desktop_icon_slot.clone(), desktop_icon_stream),
+            Subscription::run_with(self.network_slot.clone(), network_stream),
+            Subscription::run_with(self.bluetooth_slot.clone(), bluetooth_stream),
+            Subscription::run_with(self.audio_slot.clone(), audio_stream),
         ])
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::NewLayerShell { .. } | Message::NewBaseWindow { .. } => Task::none(),
+            Message::NewLayerShell { .. }
+            | Message::NewBaseWindow { .. }
+            | Message::DockMargin { .. } => Task::none(),
             Message::Shell(event) => self.handle_shell_event(event),
             Message::WindowClosed(window) => {
                 self.lock.windows.remove(&window);
@@ -927,6 +1270,16 @@ impl ShellApp {
                             self.session_menu_window = None;
                             self.session_menu.open = false;
                             self.session_menu.confirmation = None;
+                        }
+                        WindowRole::QuickPanel { .. } => {
+                            if self.quick_panel_window == Some(window) {
+                                self.quick_panel_window = None;
+                                self.quick_panel = None;
+                                self.clear_quick_panel_state();
+                            }
+                        }
+                        WindowRole::Dock { .. } => {
+                            self.dock_margin = None;
                         }
                         _ => {}
                     }
@@ -956,6 +1309,26 @@ impl ShellApp {
             Message::Control(command) => match command {
                 ControlCommand::ToggleLauncher => self.toggle_launcher(),
                 ControlCommand::Lock => self.request_lock(),
+                ControlCommand::VolumeUp => {
+                    self.send_audio_command(AudioCommand::Adjust(1));
+                    Task::none()
+                }
+                ControlCommand::VolumeDown => {
+                    self.send_audio_command(AudioCommand::Adjust(-1));
+                    Task::none()
+                }
+                ControlCommand::VolumeMute => {
+                    self.send_audio_command(AudioCommand::ToggleMute);
+                    Task::none()
+                }
+                ControlCommand::BrightnessUp => {
+                    (self.brightness_step)(1);
+                    Task::none()
+                }
+                ControlCommand::BrightnessDown => {
+                    (self.brightness_step)(-1);
+                    Task::none()
+                }
             },
             Message::ToggleLauncher => self.toggle_launcher(),
             Message::KeyPressed { window, key } => {
@@ -1030,6 +1403,12 @@ impl ShellApp {
                         }
                         ShellKey::Activate => self.activate_session_menu_selection(),
                     };
+                }
+                if self.quick_panel_window == Some(window) && self.quick_panel.is_some() {
+                    if key == ShellKey::Escape {
+                        return self.close_quick_panel();
+                    }
+                    return Task::none();
                 }
                 if self.lock.windows.contains_key(&window) && key == ShellKey::Activate {
                     return self.submit_lock();
@@ -1228,7 +1607,665 @@ impl ShellApp {
             }
             Message::SettingsSave => self.save_settings(),
             Message::SettingsCancel => self.close_settings_window(),
+            Message::DesktopIcons(icons) => self.update_desktop_icons(icons),
+            Message::DesktopIconClicked(index) => self.click_desktop_icon(index),
+            Message::DockEntryActivated(index) => self.activate_dock_entry(index),
+            Message::DockPointerEntered => self.dock_pointer_entered(),
+            Message::DockPointerLeft => self.dock_pointer_left(),
+            Message::DockTick(tick) => self.handle_dock_tick(tick),
+            Message::Network(snapshot) => {
+                self.network_snapshot = snapshot;
+                Task::none()
+            }
+            Message::QuickPanelRequested(kind) => self.request_quick_panel(kind),
+            Message::CloseQuickPanel => self.close_quick_panel(),
+            Message::WifiToggle => {
+                if self.quick_panel == Some(QuickPanelKind::Wifi) && self.network_snapshot.available
+                {
+                    let enabled = !self.network_snapshot.enabled;
+                    self.send_network_command(NetworkCommand::SetEnabled(enabled));
+                }
+                Task::none()
+            }
+            Message::WifiScan => {
+                if self.quick_panel == Some(QuickPanelKind::Wifi) && self.network_snapshot.available
+                {
+                    self.send_network_command(NetworkCommand::Scan);
+                }
+                Task::none()
+            }
+            Message::WifiDisconnect => {
+                if self.quick_panel == Some(QuickPanelKind::Wifi)
+                    && self.network_snapshot.available
+                    && self.network_snapshot.connected_ssid.is_some()
+                {
+                    self.send_network_command(NetworkCommand::Disconnect);
+                }
+                Task::none()
+            }
+            Message::WifiNetworkClicked(index) => self.click_wifi_network(index),
+            Message::WifiPasswordChanged(value) => {
+                if let Some(join) = &mut self.wifi_join
+                    && value.len() <= 256
+                    && !value.chars().any(char::is_control)
+                {
+                    join.password = value;
+                }
+                Task::none()
+            }
+            Message::WifiJoinSubmit => self.submit_wifi_join(),
+            Message::WifiJoinCancel => {
+                self.wifi_join = None;
+                Task::none()
+            }
+            Message::Bluetooth(event) => self.handle_bluetooth_event(event),
+            Message::BluetoothTogglePower => {
+                if self.quick_panel == Some(QuickPanelKind::Bluetooth)
+                    && self.bluetooth_snapshot.available
+                {
+                    let powered = !self.bluetooth_snapshot.powered;
+                    self.send_bluetooth_command(BluetoothCommand::SetPowered(powered));
+                }
+                Task::none()
+            }
+            Message::BluetoothToggleScan => {
+                if self.quick_panel == Some(QuickPanelKind::Bluetooth)
+                    && self.bluetooth_snapshot.available
+                    && self.bluetooth_snapshot.powered
+                {
+                    let discovering = !self.bluetooth_snapshot.discovering;
+                    self.send_bluetooth_command(BluetoothCommand::SetDiscovering(discovering));
+                }
+                Task::none()
+            }
+            Message::BluetoothDeviceClicked(index) => self.click_bluetooth_device(index),
+            Message::BluetoothPromptInputChanged(value) => {
+                if self.bluetooth_prompt.is_some()
+                    && value.len() <= 64
+                    && !value.chars().any(char::is_control)
+                {
+                    self.bluetooth_prompt_input = value;
+                    self.bluetooth_prompt_error = None;
+                }
+                Task::none()
+            }
+            Message::BluetoothAgentConfirm => self.confirm_bluetooth_prompt(),
+            Message::BluetoothAgentSubmit => self.submit_bluetooth_prompt(),
+            Message::BluetoothAgentCancel => self.cancel_bluetooth_prompt(),
+            Message::Audio(snapshot) => {
+                self.volume_slider = f32::from(snapshot.volume_percent);
+                self.audio_snapshot = snapshot;
+                Task::none()
+            }
+            Message::VolumeSliderChanged(value) => {
+                if self.quick_panel == Some(QuickPanelKind::Volume) {
+                    self.volume_slider = value.clamp(0.0, 100.0);
+                }
+                Task::none()
+            }
+            Message::VolumeSliderReleased => {
+                if self.quick_panel == Some(QuickPanelKind::Volume) && self.audio_snapshot.available
+                {
+                    let percent = self.volume_slider.round().clamp(0.0, 100.0) as u8;
+                    self.send_audio_command(AudioCommand::SetVolume(percent));
+                }
+                Task::none()
+            }
+            Message::VolumeMuteToggle => {
+                if self.quick_panel == Some(QuickPanelKind::Volume) && self.audio_snapshot.available
+                {
+                    self.send_audio_command(AudioCommand::ToggleMute);
+                }
+                Task::none()
+            }
         }
+    }
+
+    fn notify_error(&self, heading: &str, detail: String) {
+        if let Err(error) = self.notification_hub.notify(
+            "FoxyCat".to_owned(),
+            0,
+            String::new(),
+            heading.to_owned(),
+            detail,
+            3000,
+        ) {
+            warn!(%error, "failed to post error notification");
+        }
+    }
+
+    fn send_network_command(&self, command: NetworkCommand) {
+        if self.network_tx.send(command).is_err() {
+            warn!("network worker command channel is closed");
+            self.notify_error(
+                self.strings.status_error,
+                self.strings.status_wifi_unavailable.to_owned(),
+            );
+        }
+    }
+
+    fn send_bluetooth_command(&self, command: BluetoothCommand) {
+        if self.bluetooth_tx.send(command).is_err() {
+            warn!("Bluetooth worker command channel is closed");
+            self.notify_error(
+                self.strings.status_error,
+                self.strings.status_bluetooth_unavailable.to_owned(),
+            );
+        }
+    }
+
+    fn send_audio_command(&self, command: AudioCommand) {
+        if self.audio_tx.send(command).is_err() {
+            warn!("audio worker command channel is closed");
+            self.notify_error(
+                self.strings.status_error,
+                self.strings.status_audio_unavailable.to_owned(),
+            );
+        }
+    }
+
+    fn clear_quick_panel_state(&mut self) {
+        self.wifi_join = None;
+        if let Some(prompt) = self.bluetooth_prompt.take() {
+            self.bluetooth_broker
+                .resolve(prompt.id, cancel_agent_reply(&prompt.kind));
+        }
+        self.bluetooth_prompt_input.clear();
+        self.bluetooth_prompt_error = None;
+        self.bluetooth_notice = None;
+    }
+
+    fn close_quick_panel(&mut self) -> Task<Message> {
+        let was_bluetooth = self.quick_panel == Some(QuickPanelKind::Bluetooth);
+        self.clear_quick_panel_state();
+        if was_bluetooth && self.bluetooth_snapshot.discovering {
+            self.send_bluetooth_command(BluetoothCommand::SetDiscovering(false));
+        }
+        self.quick_panel = None;
+        if let Some(window) = self.quick_panel_window.take() {
+            self.windows.remove(&window);
+            iced::window::close(window)
+        } else {
+            Task::none()
+        }
+    }
+
+    fn request_quick_panel(&mut self, kind: QuickPanelKind) -> Task<Message> {
+        if self.lock.phase != LockPhase::Unlocked {
+            return Task::none();
+        }
+        if self.quick_panel == Some(kind) {
+            return self.close_quick_panel();
+        }
+        let mut tasks = Vec::new();
+        tasks.push(self.close_quick_panel());
+        tasks.push(self.close_launcher());
+        tasks.push(self.close_session_menu());
+        self.quick_panel = Some(kind);
+        self.clear_quick_panel_state();
+        match kind {
+            QuickPanelKind::Wifi => {
+                if self.network_snapshot.available {
+                    self.send_network_command(NetworkCommand::Refresh);
+                }
+            }
+            QuickPanelKind::Bluetooth => {
+                if self.bluetooth_snapshot.available {
+                    self.send_bluetooth_command(BluetoothCommand::Refresh);
+                }
+            }
+            QuickPanelKind::Volume => {
+                self.send_audio_command(AudioCommand::Refresh);
+            }
+        }
+        tasks.push(self.reconcile_windows());
+        Task::batch(tasks)
+    }
+
+    fn click_wifi_network(&mut self, index: usize) -> Task<Message> {
+        if self.quick_panel != Some(QuickPanelKind::Wifi) || !self.network_snapshot.available {
+            return Task::none();
+        }
+        let Some(network) = self.network_snapshot.networks.get(index).cloned() else {
+            return Task::none();
+        };
+        if network.active {
+            return Task::none();
+        }
+        if network.secured {
+            self.wifi_join = Some(WifiJoinState {
+                ssid: network.ssid,
+                secured: true,
+                password: String::new(),
+            });
+            return operation::focus(self.wifi_password_input_id.clone());
+        }
+        self.send_network_command(NetworkCommand::Connect {
+            ssid: network.ssid,
+            password: String::new(),
+            secured: false,
+        });
+        Task::none()
+    }
+
+    fn submit_wifi_join(&mut self) -> Task<Message> {
+        let Some(join) = self.wifi_join.take() else {
+            return Task::none();
+        };
+        let WifiJoinState {
+            ssid,
+            secured,
+            password,
+        } = join;
+        self.send_network_command(NetworkCommand::Connect {
+            ssid,
+            password,
+            secured,
+        });
+        Task::none()
+    }
+
+    fn handle_bluetooth_event(&mut self, event: BluetoothEvent) -> Task<Message> {
+        match event {
+            BluetoothEvent::Snapshot(snapshot) => {
+                self.bluetooth_snapshot = snapshot;
+                Task::none()
+            }
+            BluetoothEvent::Notice(kind) => {
+                self.bluetooth_notice = Some(kind);
+                Task::none()
+            }
+            BluetoothEvent::PromptCancelled => {
+                self.bluetooth_prompt = None;
+                self.bluetooth_prompt_input.clear();
+                self.bluetooth_prompt_error = None;
+                Task::none()
+            }
+            BluetoothEvent::Prompt(prompt) => {
+                if self.quick_panel != Some(QuickPanelKind::Bluetooth) {
+                    self.bluetooth_broker
+                        .resolve(prompt.id, cancel_agent_reply(&prompt.kind));
+                    return Task::none();
+                }
+                let needs_input = matches!(
+                    prompt.kind,
+                    AgentPromptKind::Passkey | AgentPromptKind::PinCode
+                );
+                self.bluetooth_prompt = Some(prompt);
+                self.bluetooth_prompt_input.clear();
+                self.bluetooth_prompt_error = None;
+                self.bluetooth_notice = None;
+                if needs_input {
+                    operation::focus(self.bluetooth_prompt_input_id.clone())
+                } else {
+                    Task::none()
+                }
+            }
+        }
+    }
+
+    fn click_bluetooth_device(&mut self, index: usize) -> Task<Message> {
+        if self.quick_panel != Some(QuickPanelKind::Bluetooth) || !self.bluetooth_snapshot.available
+        {
+            return Task::none();
+        }
+        let Some(device) = self.bluetooth_snapshot.devices.get(index).cloned() else {
+            return Task::none();
+        };
+        self.bluetooth_notice = None;
+        let command = if device.connected {
+            BluetoothCommand::Disconnect(device.path)
+        } else if device.paired {
+            BluetoothCommand::Connect(device.path)
+        } else {
+            BluetoothCommand::Pair(device.path)
+        };
+        self.send_bluetooth_command(command);
+        Task::none()
+    }
+
+    fn resolve_bluetooth_prompt(&mut self, reply: AgentReply) {
+        if let Some(prompt) = self.bluetooth_prompt.take() {
+            self.bluetooth_broker.resolve(prompt.id, reply);
+        }
+        self.bluetooth_prompt_input.clear();
+        self.bluetooth_prompt_error = None;
+    }
+
+    fn confirm_bluetooth_prompt(&mut self) -> Task<Message> {
+        if self
+            .bluetooth_prompt
+            .as_ref()
+            .is_some_and(|prompt| matches!(prompt.kind, AgentPromptKind::Confirm { .. }))
+        {
+            self.resolve_bluetooth_prompt(AgentReply::Confirm(true));
+        }
+        Task::none()
+    }
+
+    fn submit_bluetooth_prompt(&mut self) -> Task<Message> {
+        let Some(kind) = self
+            .bluetooth_prompt
+            .as_ref()
+            .map(|prompt| prompt.kind.clone())
+        else {
+            return Task::none();
+        };
+        match kind {
+            AgentPromptKind::Confirm { .. } => {
+                self.resolve_bluetooth_prompt(AgentReply::Confirm(true));
+            }
+            AgentPromptKind::Passkey => match self.bluetooth_prompt_input.trim().parse::<u32>() {
+                Ok(passkey) => {
+                    self.resolve_bluetooth_prompt(AgentReply::Passkey(Some(passkey)));
+                }
+                Err(_) => {
+                    self.bluetooth_prompt_error = Some(self.strings.status_error.to_owned());
+                }
+            },
+            AgentPromptKind::PinCode => {
+                let pin = self.bluetooth_prompt_input.trim();
+                if pin.is_empty() {
+                    self.bluetooth_prompt_error = Some(self.strings.status_error.to_owned());
+                } else {
+                    self.resolve_bluetooth_prompt(AgentReply::PinCode(Some(pin.to_owned())));
+                }
+            }
+        }
+        Task::none()
+    }
+
+    fn cancel_bluetooth_prompt(&mut self) -> Task<Message> {
+        if let Some(prompt) = self.bluetooth_prompt.take() {
+            self.bluetooth_broker
+                .resolve(prompt.id, cancel_agent_reply(&prompt.kind));
+        }
+        self.bluetooth_prompt_input.clear();
+        self.bluetooth_prompt_error = None;
+        Task::none()
+    }
+
+    fn update_desktop_icons(&mut self, icons: Vec<DesktopIcon>) -> Task<Message> {
+        let selected_path = self
+            .desktop_selected
+            .and_then(|index| self.desktop_icons.get(index).map(|icon| icon.path.clone()));
+        self.desktop_icons = icons;
+        self.desktop_selected = selected_path
+            .and_then(|path| self.desktop_icons.iter().position(|icon| icon.path == path));
+        self.desktop_last_click = None;
+        Task::none()
+    }
+
+    fn click_desktop_icon(&mut self, index: usize) -> Task<Message> {
+        if self.desktop_icons.get(index).is_none() {
+            return Task::none();
+        }
+        let now = Instant::now();
+        let double_click = self.desktop_selected == Some(index)
+            && self
+                .desktop_last_click
+                .is_some_and(|(last_index, last_time)| {
+                    last_index == index
+                        && now.saturating_duration_since(last_time) <= DESKTOP_DOUBLE_CLICK
+                });
+        self.desktop_selected = Some(index);
+        if double_click {
+            self.desktop_last_click = None;
+            return self.open_desktop_icon_at(index);
+        }
+        self.desktop_last_click = Some((index, now));
+        Task::none()
+    }
+
+    fn open_desktop_icon_at(&mut self, index: usize) -> Task<Message> {
+        let Some(icon) = self.desktop_icons.get(index).cloned() else {
+            return Task::none();
+        };
+        if let Err(error) = open_desktop_icon(&icon) {
+            warn!(
+                path = %icon.path.display(),
+                %error,
+                "failed to open desktop item"
+            );
+            self.notify_error(self.strings.desktop_open_failed, error);
+        }
+        Task::none()
+    }
+
+    fn focus_toplevel_or_launch(
+        &mut self,
+        match_app_ids: &[&str],
+        program: &str,
+        args: &[&str],
+    ) -> Task<Message> {
+        if let Some(toplevel) = self.wm_state.toplevels.values().find(|toplevel| {
+            match_app_ids
+                .iter()
+                .any(|candidate| toplevel.app_id.eq_ignore_ascii_case(candidate))
+        }) {
+            if self
+                .wm_commands
+                .unbounded_send(WmIpcCommand::FocusToplevel(toplevel.id))
+                .is_err()
+            {
+                warn!("compositor IPC command channel is closed");
+            }
+            return Task::none();
+        }
+        if let Err(error) = spawn_program(program, args) {
+            warn!(program, %error, "dock application launch failed");
+            self.notify_error(self.strings.launch_failed, error);
+        }
+        Task::none()
+    }
+
+    fn activate_dock_entry(&mut self, index: usize) -> Task<Message> {
+        let Some(kind) = self.dock_entries.get(index).copied() else {
+            return Task::none();
+        };
+        match kind {
+            DockEntryKind::Terminal => {
+                self.focus_toplevel_or_launch(&["foxycat-terminal"], "foxycat-terminal", &[])
+            }
+            DockEntryKind::Files => {
+                self.focus_toplevel_or_launch(&["foxycat-files"], "foxycat-files", &[])
+            }
+            DockEntryKind::Settings => {
+                if let Some(toplevel) = self
+                    .wm_state
+                    .toplevels
+                    .values()
+                    .find(|toplevel| toplevel.app_id.eq_ignore_ascii_case(SETTINGS_APP_ID))
+                {
+                    if self
+                        .wm_commands
+                        .unbounded_send(WmIpcCommand::FocusToplevel(toplevel.id))
+                        .is_err()
+                    {
+                        warn!("compositor IPC command channel is closed");
+                    }
+                    Task::none()
+                } else {
+                    self.open_settings()
+                }
+            }
+            DockEntryKind::Application(app_index) => {
+                let Some(app) = self.applications.get(app_index).cloned() else {
+                    return Task::none();
+                };
+                let stem = app
+                    .desktop_id
+                    .strip_suffix(".desktop")
+                    .unwrap_or(&app.desktop_id);
+                if let Some(toplevel) = self.wm_state.toplevels.values().find(|toplevel| {
+                    toplevel.app_id.eq_ignore_ascii_case(&app.desktop_id)
+                        || toplevel.app_id.eq_ignore_ascii_case(stem)
+                }) {
+                    if self
+                        .wm_commands
+                        .unbounded_send(WmIpcCommand::FocusToplevel(toplevel.id))
+                        .is_err()
+                    {
+                        warn!("compositor IPC command channel is closed");
+                    }
+                    return Task::none();
+                }
+                if let Err(error) = spawn_application(&app) {
+                    warn!(desktop_id = %app.desktop_id, %error, "dock application launch failed");
+                    self.notify_error(self.strings.launch_failed, error);
+                }
+                Task::none()
+            }
+        }
+    }
+
+    fn dock_width(&self, output_width: u32) -> u32 {
+        let count = self.dock_entries.len().max(1) as f32;
+        let spacing = self.tokens.spacing.xs * (count - 1.0);
+        let needed = DOCK_PADDING * 2.0 + DOCK_ITEM_WIDTH * count + spacing;
+        let maximum = output_width.saturating_sub(24).max(120) as f32;
+        needed.ceil().clamp(160.0, maximum) as u32
+    }
+
+    fn dock_layer_settings(&self, output_id: u32, output_width: u32) -> NewLayerShellSettings {
+        NewLayerShellSettings {
+            size: LayerSize::px(self.dock_width(output_width), DOCK_HEIGHT as u32),
+            layer: Layer::Top,
+            anchor: Anchor::Bottom | Anchor::Left,
+            exclusive_zone: None,
+            margin: Some(self.dock_margin_for()),
+            keyboard_interactivity: KeyboardInteractivity::None,
+            output_option: OutputOption::GlobalName(output_id),
+            ..Default::default()
+        }
+    }
+
+    fn dock_margin_for(&self) -> Margin {
+        let width = self
+            .primary_output_id()
+            .and_then(|id| self.outputs.get(&id))
+            .map(OutputSnapshot::width)
+            .unwrap_or(1280);
+        let dock_width = self.dock_width(width);
+        let left = ((width.saturating_sub(dock_width)) / 2) as i32;
+        let hidden = -(DOCK_HEIGHT - DOCK_REVEAL_STRIP);
+        let shown = if self.config.panel.is_bottom() {
+            self.panel_height as f32 + 8.0
+        } else {
+            8.0
+        };
+        let bottom = hidden + (shown - hidden) * self.dock.progress;
+        Margin {
+            top: 0,
+            right: 0,
+            bottom: bottom.round() as i32,
+            left,
+        }
+    }
+
+    fn apply_dock_margin(&mut self) -> Task<Message> {
+        let margin = self.dock_margin_for();
+        self.dock_margin = Some(margin);
+        let dock_window = self
+            .windows
+            .iter()
+            .find_map(|(window, role)| matches!(role, WindowRole::Dock { .. }).then_some(*window));
+        if let Some(window) = dock_window {
+            Task::done(Message::DockMargin { window, margin })
+        } else {
+            Task::none()
+        }
+    }
+
+    fn start_dock_slide(&mut self, show: bool) {
+        self.dock.slide_generation = self.dock.slide_generation.wrapping_add(1).max(1);
+        let generation = self.dock.slide_generation;
+        let kind = if show {
+            DockTickKind::SlideUp
+        } else {
+            DockTickKind::SlideDown
+        };
+        let sender = self.dock_tick_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("foxycat-shell-dock-slide".to_owned())
+            .spawn(move || {
+                for _ in 0..DOCK_SLIDE_FRAMES {
+                    std::thread::sleep(DOCK_SLIDE_INTERVAL);
+                    if sender
+                        .unbounded_send(DockTick { generation, kind })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+    }
+
+    fn dock_pointer_entered(&mut self) -> Task<Message> {
+        if self.lock.phase != LockPhase::Unlocked || !self.config.dock.enabled {
+            return Task::none();
+        }
+        self.dock.hovered = true;
+        self.dock.hide_generation = self.dock.hide_generation.wrapping_add(1).max(1);
+        if self.dock.progress < 1.0 {
+            self.start_dock_slide(true);
+        }
+        Task::none()
+    }
+
+    fn dock_pointer_left(&mut self) -> Task<Message> {
+        self.dock.hovered = false;
+        self.dock.hide_generation = self.dock.hide_generation.wrapping_add(1).max(1);
+        let generation = self.dock.hide_generation;
+        let sender = self.dock_tick_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("foxycat-shell-dock-hide".to_owned())
+            .spawn(move || {
+                std::thread::sleep(DOCK_HIDE_DELAY);
+                let _ = sender.unbounded_send(DockTick {
+                    generation,
+                    kind: DockTickKind::Hide,
+                });
+            });
+        Task::none()
+    }
+
+    fn handle_dock_tick(&mut self, tick: DockTick) -> Task<Message> {
+        const STEP: f32 = 1.0 / DOCK_SLIDE_FRAMES as f32;
+        match tick.kind {
+            DockTickKind::Hide => {
+                if tick.generation == self.dock.hide_generation
+                    && !self.dock.hovered
+                    && self.lock.phase == LockPhase::Unlocked
+                    && self.dock.progress > 0.0
+                {
+                    self.start_dock_slide(false);
+                }
+                Task::none()
+            }
+            DockTickKind::SlideUp => {
+                if tick.generation != self.dock.slide_generation {
+                    return Task::none();
+                }
+                self.dock.progress = (self.dock.progress + STEP).min(1.0);
+                self.apply_dock_margin()
+            }
+            DockTickKind::SlideDown => {
+                if tick.generation != self.dock.slide_generation {
+                    return Task::none();
+                }
+                self.dock.progress = (self.dock.progress - STEP).max(0.0);
+                self.apply_dock_margin()
+            }
+        }
+    }
+
+    fn reset_dock_hidden(&mut self) {
+        self.dock.hovered = false;
+        self.dock.progress = 0.0;
+        self.dock.slide_generation = self.dock.slide_generation.wrapping_add(1).max(1);
+        self.dock.hide_generation = self.dock.hide_generation.wrapping_add(1).max(1);
+        self.dock_margin = None;
     }
 
     fn clear_settings_banners(&mut self) {
@@ -1240,9 +2277,9 @@ impl ShellApp {
         if self.lock.phase != LockPhase::Unlocked {
             return Task::none();
         }
-        let close_menu = self.close_session_menu();
+        let close_overlays = Task::batch([self.close_quick_panel(), self.close_session_menu()]);
         if self.settings_window.is_some() {
-            return close_menu;
+            return close_overlays;
         }
         let form = load_settings_form(&self.settings_paths, |key| std::env::var_os(key));
         self.settings = SettingsWindowState {
@@ -1264,7 +2301,7 @@ impl ShellApp {
             ..Default::default()
         };
         Task::batch([
-            close_menu,
+            close_overlays,
             Task::done(Message::NewBaseWindow { settings, id }),
         ])
     }
@@ -1340,13 +2377,17 @@ impl ShellApp {
         self.config = loaded.config;
         self.background = load_background(&self.config, &self.tokens);
         self.panel_height = panel_height(&self.tokens);
+        self.dock_entries = resolve_dock_entries(&self.config, &self.applications);
+        self.reset_dock_hidden();
 
         let mut tasks = Vec::new();
         let stale_layers: Vec<window::Id> = self
             .windows
             .iter()
             .filter_map(|(window, role)| match role {
-                WindowRole::Background { .. } | WindowRole::Panel { .. } => Some(*window),
+                WindowRole::Background { .. }
+                | WindowRole::Panel { .. }
+                | WindowRole::Dock { .. } => Some(*window),
                 _ => None,
             })
             .collect();
@@ -1374,15 +2415,19 @@ impl ShellApp {
             display_name,
             ..LockState::unlocked()
         };
-        let mut tasks = Vec::new();
-        tasks.push(self.close_launcher());
-        tasks.push(self.close_session_menu());
-        tasks.push(self.close_settings_window());
+        let mut tasks = vec![
+            self.close_launcher(),
+            self.close_session_menu(),
+            self.close_settings_window(),
+            self.close_quick_panel(),
+        ];
+        self.reset_dock_hidden();
         for (_, window) in self.notification_windows.drain(..) {
             self.windows.remove(&window);
             tasks.push(iced::window::close(window));
         }
         tasks.push(Task::done(Message::LockAction));
+        tasks.push(self.reconcile_windows());
         Task::batch(tasks)
     }
 
@@ -1514,7 +2559,8 @@ impl ShellApp {
             self.session_menu.confirmation = None;
             self.session_menu.notice = None;
             self.session_menu.error = None;
-            self.reconcile_windows()
+            let close_panel = self.close_quick_panel();
+            Task::batch([close_panel, self.reconcile_windows()])
         }
     }
 
@@ -1676,7 +2722,8 @@ impl ShellApp {
             self.launcher.open = true;
             self.launcher.query.clear();
             self.refresh_launcher_results();
-            self.reconcile_windows()
+            let close_panel = self.close_quick_panel();
+            Task::batch([close_panel, self.reconcile_windows()])
         }
     }
 
@@ -1747,6 +2794,12 @@ impl ShellApp {
                 WindowRole::Background { output_id } | WindowRole::Panel { output_id } => {
                     self.outputs.contains_key(&output_id)
                 }
+                WindowRole::Dock { output_id } => {
+                    unlocked
+                        && self.config.dock.enabled
+                        && desired_primary == Some(output_id)
+                        && self.outputs.contains_key(&output_id)
+                }
                 WindowRole::Launcher { output_id } => {
                     unlocked && self.launcher.open && desired_primary == Some(output_id)
                 }
@@ -1763,6 +2816,9 @@ impl ShellApp {
                 }
                 WindowRole::SessionMenu { output_id } => {
                     unlocked && self.session_menu.open && desired_primary == Some(output_id)
+                }
+                WindowRole::QuickPanel { output_id, kind } => {
+                    unlocked && self.quick_panel == Some(kind) && desired_primary == Some(output_id)
                 }
             };
             if !valid {
@@ -1781,6 +2837,16 @@ impl ShellApp {
                     }
                     WindowRole::SessionMenu { .. } if self.session_menu_window == Some(window) => {
                         self.session_menu_window = None;
+                    }
+                    WindowRole::QuickPanel { .. } => {
+                        if self.quick_panel_window == Some(window) {
+                            self.quick_panel_window = None;
+                        }
+                        self.quick_panel = None;
+                        self.clear_quick_panel_state();
+                    }
+                    WindowRole::Dock { .. } => {
+                        self.dock_margin = None;
                     }
                     _ => {}
                 }
@@ -1805,6 +2871,11 @@ impl ShellApp {
                 self.windows.remove(&window);
                 tasks.push(iced::window::close(window));
             }
+        }
+        if self.quick_panel.is_some() && desired_primary.is_none() {
+            self.quick_panel = None;
+            self.quick_panel_window = None;
+            self.clear_quick_panel_state();
         }
 
         let output_ids: Vec<u32> = self.outputs.keys().copied().collect();
@@ -1905,6 +2976,76 @@ impl ShellApp {
                 .insert(id, WindowRole::SessionMenu { output_id: primary });
             tasks.push(Task::done(Message::NewLayerShell { settings, id }));
         }
+        if unlocked
+            && self.config.dock.enabled
+            && let Some(primary) = desired_primary
+        {
+            let output_width = self
+                .outputs
+                .get(&primary)
+                .map(OutputSnapshot::width)
+                .unwrap_or(1280);
+            let existing_dock = self.windows.iter().find_map(|(window, role)| {
+                matches!(
+                    role,
+                    WindowRole::Dock { output_id } if *output_id == primary
+                )
+                .then_some(*window)
+            });
+            if let Some(window) = existing_dock {
+                let desired = self.dock_margin_for();
+                if self.dock_margin != Some(desired) {
+                    self.dock_margin = Some(desired);
+                    tasks.push(Task::done(Message::DockMargin {
+                        window,
+                        margin: desired,
+                    }));
+                }
+            } else {
+                let id = window::Id::unique();
+                let settings = self.dock_layer_settings(primary, output_width);
+                self.dock_margin = settings.margin;
+                self.windows
+                    .insert(id, WindowRole::Dock { output_id: primary });
+                tasks.push(Task::done(Message::NewLayerShell { settings, id }));
+            }
+        }
+        if unlocked
+            && let Some(kind) = self.quick_panel
+            && let Some(primary) = desired_primary
+        {
+            let existing_panel = self.windows.iter().find_map(|(window, role)| {
+                matches!(
+                    role,
+                    WindowRole::QuickPanel { output_id, kind: panel_kind }
+                        if *output_id == primary && *panel_kind == kind
+                )
+                .then_some(*window)
+            });
+            if let Some(window) = existing_panel {
+                self.quick_panel_window = Some(window);
+            } else if self.quick_panel_window.is_none() {
+                let id = window::Id::unique();
+                let settings = corner_overlay_settings(
+                    &self.tokens,
+                    self.config.panel.is_bottom(),
+                    self.panel_height,
+                    primary,
+                    QUICK_PANEL_WIDTH,
+                    kind.height(),
+                    KeyboardInteractivity::Exclusive,
+                );
+                self.quick_panel_window = Some(id);
+                self.windows.insert(
+                    id,
+                    WindowRole::QuickPanel {
+                        output_id: primary,
+                        kind,
+                    },
+                );
+                tasks.push(Task::done(Message::NewLayerShell { settings, id }));
+            }
+        }
         Task::batch(tasks)
     }
 
@@ -1924,17 +3065,19 @@ impl ShellApp {
             return if interactive {
                 self.lock_interactive_view()
             } else {
-                self.background_view()
+                self.background_view(None)
             };
         }
         match self.windows.get(&window) {
-            Some(WindowRole::Background { .. }) => self.background_view(),
+            Some(WindowRole::Background { output_id }) => self.background_view(Some(*output_id)),
             Some(WindowRole::Panel { .. }) => self.panel_view(),
+            Some(WindowRole::Dock { .. }) => self.dock_view(),
             Some(WindowRole::Launcher { .. }) => self.launcher_view(),
             Some(WindowRole::Notifications {
                 notification_id, ..
             }) => self.notifications_view(*notification_id),
             Some(WindowRole::SessionMenu { .. }) => self.session_menu_view(),
+            Some(WindowRole::QuickPanel { kind, .. }) => self.quick_panel_view(*kind),
             None => empty_view(),
         }
     }
@@ -2131,11 +3274,101 @@ impl ShellApp {
             .into()
     }
 
-    fn background_view(&self) -> Element<'_, Message> {
-        image_widget(self.background.clone())
+    fn background_view(&self, output_id: Option<u32>) -> Element<'_, Message> {
+        let background = image_widget(self.background.clone())
             .width(Length::Fill)
             .height(Length::Fill)
-            .content_fit(ContentFit::Cover)
+            .content_fit(ContentFit::Cover);
+        let show_icons = output_id.is_some_and(|output_id| {
+            self.config.desktop.show_icons
+                && self.primary_output_id() == Some(output_id)
+                && !self.desktop_icons.is_empty()
+        });
+        if !show_icons {
+            return background.into();
+        }
+        let tokens = &self.tokens;
+        let output_width = output_id
+            .and_then(|id| self.outputs.get(&id))
+            .map(OutputSnapshot::width)
+            .unwrap_or(1280) as f32;
+        let columns = (((output_width - 32.0) / DESKTOP_CELL_WIDTH).floor() as usize).max(1);
+        let mut rows: Vec<Element<'_, Message>> = Vec::new();
+        for row_start in (0..self.desktop_icons.len()).step_by(columns) {
+            let mut items: Vec<Element<'_, Message>> = Vec::new();
+            for index in row_start..(row_start + columns).min(self.desktop_icons.len()) {
+                let icon = &self.desktop_icons[index];
+                let selected = self.desktop_selected == Some(index);
+                let icon_widget: Element<'_, Message> = match &icon.kind {
+                    DesktopIconKind::Application(app) => image_widget(application_icon_sized(
+                        app,
+                        tokens,
+                        DESKTOP_ICON_SIZE as u16,
+                    ))
+                    .width(DESKTOP_ICON_SIZE)
+                    .height(DESKTOP_ICON_SIZE)
+                    .into(),
+                    DesktopIconKind::Directory | DesktopIconKind::File => image_widget(
+                        icons::icon_handle_sized(&tokens.icons.files, DESKTOP_ICON_SIZE as u16),
+                    )
+                    .width(DESKTOP_ICON_SIZE)
+                    .height(DESKTOP_ICON_SIZE)
+                    .into(),
+                };
+                let label_tokens = tokens.clone();
+                let label = truncate_title(&icon.label, 12);
+                let content = column![
+                    container(icon_widget)
+                        .width(Length::Fill)
+                        .center_x(Length::Fill),
+                    container(
+                        text(label)
+                            .size(tokens.typography.font_size_small)
+                            .style(move |_| style::text_style(&label_tokens)),
+                    )
+                    .width(Length::Fill)
+                    .center_x(Length::Fill),
+                ]
+                .spacing(tokens.spacing.xs)
+                .align_x(Alignment::Center)
+                .width(Length::Fill);
+                let button_tokens = tokens.clone();
+                items.push(
+                    button(content)
+                        .on_press(Message::DesktopIconClicked(index))
+                        .padding([6.0, 4.0])
+                        .width(Length::Fixed(DESKTOP_CELL_WIDTH - 8.0))
+                        .style(move |_, status| {
+                            desktop_icon_style(&button_tokens, selected, status)
+                        })
+                        .into(),
+                );
+            }
+            rows.push(
+                row(items)
+                    .spacing(tokens.spacing.xs)
+                    .width(Length::Fill)
+                    .into(),
+            );
+        }
+        let top_padding = if self.config.panel.is_bottom() {
+            12.0
+        } else {
+            self.panel_height as f32 + 12.0
+        };
+        let grid = container(
+            column(rows)
+                .spacing(tokens.spacing.small)
+                .width(Length::Fill),
+        )
+        .padding([top_padding, 16.0])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(Alignment::Start)
+        .align_y(Alignment::Start);
+        stack([background.into(), grid.into()])
+            .width(Length::Fill)
+            .height(Length::Fill)
             .into()
     }
 
@@ -2303,6 +3536,80 @@ impl ShellApp {
             .width(Length::Fill)
             .style(move |_| style::text_style(&title_tokens));
 
+        let network = &self.network_snapshot;
+        let wifi_active = self.quick_panel == Some(QuickPanelKind::Wifi)
+            || (network.available && network.enabled && network.connected_ssid.is_some());
+        let wifi_tokens = tokens.clone();
+        let mut wifi_content: Vec<Element<'_, Message>> = vec![
+            icons::icon_from(tokens, |icons| &icons.network)
+                .width(18)
+                .height(18)
+                .into(),
+        ];
+        if network.available
+            && network.enabled
+            && let Some(ssid) = &network.connected_ssid
+        {
+            let ssid_tokens = tokens.clone();
+            let ssid = truncate_title(ssid, 12);
+            wifi_content.push(
+                text(ssid)
+                    .size(size_small)
+                    .style(move |_| style::muted_text_style(&ssid_tokens))
+                    .into(),
+            );
+        }
+        let wifi_button = button(row(wifi_content).spacing(3.0).align_y(Alignment::Center))
+            .on_press(Message::QuickPanelRequested(QuickPanelKind::Wifi))
+            .padding([5.0, 6.0])
+            .style(move |_, status| panel_button_style(&wifi_tokens, wifi_active, status));
+
+        let bluetooth = &self.bluetooth_snapshot;
+        let bluetooth_active = self.quick_panel == Some(QuickPanelKind::Bluetooth)
+            || (bluetooth.available
+                && bluetooth.powered
+                && bluetooth.devices.iter().any(|device| device.connected));
+        let bluetooth_tokens = tokens.clone();
+        let bluetooth_button = button(
+            icons::icon_from(tokens, |icons| &icons.bluetooth)
+                .width(18)
+                .height(18),
+        )
+        .on_press(Message::QuickPanelRequested(QuickPanelKind::Bluetooth))
+        .padding([6.0, 6.0])
+        .style(move |_, status| panel_button_style(&bluetooth_tokens, bluetooth_active, status));
+
+        let audio = &self.audio_snapshot;
+        let volume_active =
+            self.quick_panel == Some(QuickPanelKind::Volume) || (audio.available && audio.muted);
+        let volume_muted = audio.muted;
+        let volume_tokens = tokens.clone();
+        let mut volume_content: Vec<Element<'_, Message>> = vec![
+            icons::icon_from(tokens, move |icons| {
+                if volume_muted {
+                    &icons.volume_muted
+                } else {
+                    &icons.volume
+                }
+            })
+            .width(18)
+            .height(18)
+            .into(),
+        ];
+        if audio.available {
+            let percent_tokens = tokens.clone();
+            volume_content.push(
+                text(format!("{}%", audio.volume_percent))
+                    .size(size_small)
+                    .style(move |_| style::muted_text_style(&percent_tokens))
+                    .into(),
+            );
+        }
+        let volume_button = button(row(volume_content).spacing(3.0).align_y(Alignment::Center))
+            .on_press(Message::QuickPanelRequested(QuickPanelKind::Volume))
+            .padding([5.0, 6.0])
+            .style(move |_, status| panel_button_style(&volume_tokens, volume_active, status));
+
         let clock_tokens = tokens.clone();
         let clock_column = column![
             text(&self.clock.time).size(size_body),
@@ -2330,6 +3637,9 @@ impl ShellApp {
                 launcher_button,
                 workspace_row,
                 container(title_text).padding([0.0, spacing.small]),
+                wifi_button,
+                bluetooth_button,
+                volume_button,
                 clock_column,
                 session_button,
             ]
@@ -2343,6 +3653,647 @@ impl ShellApp {
         .height(Length::Fill)
         .style(move |_| panel_background(&surface_tokens))
         .into()
+    }
+
+    fn dock_view(&self) -> Element<'_, Message> {
+        let tokens = &self.tokens;
+        let spacing = &tokens.spacing;
+        let mut entries: Vec<Element<'_, Message>> = Vec::new();
+        for (index, entry) in self.dock_entries.iter().enumerate() {
+            let icon: Element<'_, Message> = match entry {
+                DockEntryKind::Terminal => {
+                    icons::icon_sized_from(tokens, DOCK_ICON_SIZE as u16, |icons| &icons.terminal)
+                        .width(DOCK_ICON_SIZE)
+                        .height(DOCK_ICON_SIZE)
+                        .into()
+                }
+                DockEntryKind::Files => {
+                    icons::icon_sized_from(tokens, DOCK_ICON_SIZE as u16, |icons| &icons.files)
+                        .width(DOCK_ICON_SIZE)
+                        .height(DOCK_ICON_SIZE)
+                        .into()
+                }
+                DockEntryKind::Settings => {
+                    icons::icon_sized_from(tokens, DOCK_ICON_SIZE as u16, |icons| &icons.settings)
+                        .width(DOCK_ICON_SIZE)
+                        .height(DOCK_ICON_SIZE)
+                        .into()
+                }
+                DockEntryKind::Application(app_index) => {
+                    if let Some(app) = self.applications.get(*app_index) {
+                        image_widget(application_icon_sized(app, tokens, DOCK_ICON_SIZE as u16))
+                            .width(DOCK_ICON_SIZE)
+                            .height(DOCK_ICON_SIZE)
+                            .into()
+                    } else {
+                        icons::icon_sized_from(tokens, DOCK_ICON_SIZE as u16, |icons| {
+                            &icons.launcher
+                        })
+                        .width(DOCK_ICON_SIZE)
+                        .height(DOCK_ICON_SIZE)
+                        .into()
+                    }
+                }
+            };
+            let button_tokens = tokens.clone();
+            entries.push(
+                button(
+                    container(icon)
+                        .width(Length::Fixed(DOCK_ICON_SIZE))
+                        .height(Length::Fixed(DOCK_ICON_SIZE)),
+                )
+                .on_press(Message::DockEntryActivated(index))
+                .padding([6.0, 6.0])
+                .style(move |_, status| panel_button_style(&button_tokens, false, status))
+                .into(),
+            );
+        }
+        let entries_row = row(entries).spacing(spacing.xs).align_y(Alignment::Center);
+        let surface_tokens = tokens.clone();
+        let content = container(entries_row)
+            .padding([8.0, DOCK_PADDING])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .style(move |_| panel_background(&surface_tokens));
+        mouse_area(content)
+            .on_enter(Message::DockPointerEntered)
+            .on_exit(Message::DockPointerLeft)
+            .into()
+    }
+
+    fn quick_panel_header(
+        &self,
+        kind: QuickPanelKind,
+        title: &'static str,
+    ) -> Element<'_, Message> {
+        let tokens = &self.tokens;
+        let icon_ref = match kind {
+            QuickPanelKind::Wifi => &tokens.icons.network,
+            QuickPanelKind::Bluetooth => &tokens.icons.bluetooth,
+            QuickPanelKind::Volume => {
+                if self.audio_snapshot.muted {
+                    &tokens.icons.volume_muted
+                } else {
+                    &tokens.icons.volume
+                }
+            }
+        };
+        let title_tokens = tokens.clone();
+        row![
+            icons::icon(icon_ref).width(20).height(20),
+            text(title)
+                .size(tokens.typography.font_size_large)
+                .style(move |_| style::text_style(&title_tokens)),
+            Space::new().width(Length::Fill),
+            components::icon_button_sized(
+                tokens,
+                icons::icon_handle(&tokens.icons.close),
+                14.0,
+                6.0,
+                Message::CloseQuickPanel,
+                false,
+            ),
+        ]
+        .spacing(tokens.spacing.small)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .into()
+    }
+
+    fn quick_panel_view(&self, kind: QuickPanelKind) -> Element<'_, Message> {
+        let tokens = &self.tokens;
+        let title = match kind {
+            QuickPanelKind::Wifi => self.strings.quick_wifi_title,
+            QuickPanelKind::Bluetooth => self.strings.quick_bluetooth_title,
+            QuickPanelKind::Volume => self.strings.quick_volume_title,
+        };
+        let header = self.quick_panel_header(kind, title);
+        let body = match kind {
+            QuickPanelKind::Wifi => self.wifi_panel_view(),
+            QuickPanelKind::Bluetooth => self.bluetooth_panel_view(),
+            QuickPanelKind::Volume => self.volume_panel_view(),
+        };
+        let root_tokens = tokens.clone();
+        container(
+            column![header, body]
+                .spacing(tokens.spacing.medium)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .padding(tokens.spacing.large)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| style::background(&root_tokens))
+        .into()
+    }
+
+    fn wifi_panel_view(&self) -> Element<'_, Message> {
+        let tokens = &self.tokens;
+        let strings = self.strings;
+        let spacing = &tokens.spacing;
+        let size_body = tokens.typography.font_size_body;
+        let size_small = tokens.typography.font_size_small;
+        let snapshot = &self.network_snapshot;
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
+        if !snapshot.available {
+            items.push(
+                components::banner(
+                    tokens,
+                    strings.status_wifi_unavailable.to_owned(),
+                    tokens.colors.error,
+                )
+                .into(),
+            );
+            if let Some(error) = &snapshot.error {
+                items.push(
+                    text(error.clone())
+                        .size(size_small)
+                        .style(move |_| style::muted_text_style(tokens))
+                        .into(),
+                );
+            }
+        } else {
+            let status_label = if snapshot.enabled {
+                strings.wifi_on
+            } else {
+                strings.wifi_off
+            };
+            let toggle_label = if snapshot.enabled {
+                strings.wifi_turn_off
+            } else {
+                strings.wifi_turn_on
+            };
+            items.push(
+                row![
+                    text(status_label).size(size_body),
+                    Space::new().width(Length::Fill),
+                    components::secondary_button(tokens, toggle_label, Message::WifiToggle),
+                ]
+                .spacing(spacing.small)
+                .align_y(Alignment::Center)
+                .width(Length::Fill)
+                .into(),
+            );
+            if let Some(ssid) = &snapshot.connected_ssid {
+                items.push(
+                    row![
+                        text(format!("{}: {}", strings.wifi_connected, ssid))
+                            .size(size_small)
+                            .width(Length::Fill),
+                        components::secondary_button(
+                            tokens,
+                            strings.wifi_disconnect,
+                            Message::WifiDisconnect,
+                        ),
+                    ]
+                    .spacing(spacing.small)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill)
+                    .into(),
+                );
+            } else {
+                items.push(
+                    text(strings.wifi_disconnected)
+                        .size(size_small)
+                        .style(move |_| style::muted_text_style(tokens))
+                        .into(),
+                );
+            }
+            if let Some(error) = &snapshot.error {
+                items.push(
+                    components::banner(
+                        tokens,
+                        format!("{}: {error}", strings.status_error),
+                        tokens.colors.error,
+                    )
+                    .into(),
+                );
+            }
+            if let Some(join) = &self.wifi_join {
+                let label = format!("{}: {}", strings.wifi_password_for, join.ssid);
+                let input = components::text_input(
+                    tokens,
+                    strings.wifi_password_placeholder,
+                    &join.password,
+                )
+                .id(self.wifi_password_input_id.clone())
+                .secure(true)
+                .on_input(Message::WifiPasswordChanged)
+                .on_submit(Message::WifiJoinSubmit);
+                items.push(
+                    text(label)
+                        .size(size_small)
+                        .style(move |_| style::muted_text_style(tokens))
+                        .into(),
+                );
+                items.push(input.into());
+                items.push(
+                    row![
+                        Space::new().width(Length::Fill),
+                        components::secondary_button(
+                            tokens,
+                            strings.wifi_cancel,
+                            Message::WifiJoinCancel,
+                        ),
+                        components::primary_button(
+                            tokens,
+                            strings.wifi_connect,
+                            Message::WifiJoinSubmit,
+                        ),
+                    ]
+                    .spacing(spacing.small)
+                    .align_y(Alignment::Center)
+                    .into(),
+                );
+            } else {
+                items.push(
+                    row![
+                        text(strings.wifi_networks)
+                            .size(size_small)
+                            .style(move |_| style::muted_text_style(tokens)),
+                        Space::new().width(Length::Fill),
+                        components::secondary_button(tokens, strings.wifi_scan, Message::WifiScan),
+                    ]
+                    .spacing(spacing.small)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill)
+                    .into(),
+                );
+                if snapshot.networks.is_empty() {
+                    items.push(
+                        container(
+                            text(strings.wifi_no_networks)
+                                .size(size_body)
+                                .style(move |_| style::muted_text_style(tokens)),
+                        )
+                        .width(Length::Fill)
+                        .height(Length::Fixed(100.0))
+                        .center_x(Length::Fill)
+                        .center_y(Length::Fill)
+                        .into(),
+                    );
+                } else {
+                    let mut rows: Vec<Element<'_, Message>> = Vec::new();
+                    for (index, network) in snapshot.networks.iter().enumerate() {
+                        let state = match (network.active, network.secured) {
+                            (true, true) => format!(
+                                "{} · {}",
+                                strings.wifi_connected_badge, strings.wifi_secured
+                            ),
+                            (true, false) => strings.wifi_connected_badge.to_owned(),
+                            (false, true) => strings.wifi_secured.to_owned(),
+                            (false, false) => strings.wifi_open.to_owned(),
+                        };
+                        rows.push(
+                            components::icon_menu_row(
+                                tokens,
+                                icons::icon_handle(&tokens.icons.network),
+                                18.0,
+                                network.ssid.clone(),
+                                Some(format!("{state} · {}%", network.strength)),
+                                network.active,
+                                Message::WifiNetworkClicked(index),
+                            )
+                            .into(),
+                        );
+                    }
+                    items.push(
+                        scrollable(column(rows).spacing(spacing.xs).width(Length::Fill))
+                            .height(Length::Fill)
+                            .into(),
+                    );
+                }
+            }
+        }
+        column(items)
+            .spacing(spacing.medium)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn bluetooth_panel_view(&self) -> Element<'_, Message> {
+        let tokens = &self.tokens;
+        let strings = self.strings;
+        let spacing = &tokens.spacing;
+        let size_body = tokens.typography.font_size_body;
+        let size_small = tokens.typography.font_size_small;
+        let snapshot = &self.bluetooth_snapshot;
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
+        if !snapshot.available {
+            items.push(
+                components::banner(
+                    tokens,
+                    strings.status_bluetooth_unavailable.to_owned(),
+                    tokens.colors.error,
+                )
+                .into(),
+            );
+            if let Some(error) = &snapshot.error {
+                items.push(
+                    text(error.clone())
+                        .size(size_small)
+                        .style(move |_| style::muted_text_style(tokens))
+                        .into(),
+                );
+            }
+        } else {
+            let status_label = if snapshot.powered {
+                strings.bluetooth_on
+            } else {
+                strings.bluetooth_off
+            };
+            let power_label = if snapshot.powered {
+                strings.bluetooth_turn_off
+            } else {
+                strings.bluetooth_turn_on
+            };
+            let scan_label = if snapshot.discovering {
+                strings.bluetooth_stop_scan
+            } else {
+                strings.bluetooth_scan
+            };
+            let mut status_children: Vec<Element<'_, Message>> = vec![
+                text(status_label).size(size_body).into(),
+                Space::new().width(Length::Fill).into(),
+            ];
+            if snapshot.powered {
+                status_children.push(
+                    components::secondary_button(tokens, scan_label, Message::BluetoothToggleScan)
+                        .into(),
+                );
+            }
+            status_children.push(
+                components::secondary_button(tokens, power_label, Message::BluetoothTogglePower)
+                    .into(),
+            );
+            items.push(
+                row(status_children)
+                    .spacing(spacing.small)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill)
+                    .into(),
+            );
+            if let Some(error) = &snapshot.error {
+                items.push(
+                    components::banner(
+                        tokens,
+                        format!("{}: {error}", strings.status_error),
+                        tokens.colors.error,
+                    )
+                    .into(),
+                );
+            }
+            if self.bluetooth_prompt.is_none()
+                && let Some(notice) = &self.bluetooth_notice
+            {
+                let notice_text = match notice {
+                    BluetoothNoticeKind::Passkey(passkey) => {
+                        format!("{}: {passkey}", strings.bluetooth_passkey_label)
+                    }
+                    BluetoothNoticeKind::PinCode(pin) => {
+                        format!("{}: {pin}", strings.bluetooth_pin_label)
+                    }
+                };
+                items.push(components::banner(tokens, notice_text, tokens.colors.warning).into());
+            }
+            if let Some(prompt) = &self.bluetooth_prompt {
+                match &prompt.kind {
+                    AgentPromptKind::Confirm { passkey, service } => {
+                        let heading = if *service {
+                            format!("{} {}", strings.bluetooth_service_prompt, prompt.device)
+                        } else {
+                            format!("{} {}", strings.bluetooth_pair_with, prompt.device)
+                        };
+                        items.push(text(heading).size(size_body).into());
+                        if let Some(passkey) = passkey {
+                            items.push(
+                                text(format!("{}: {passkey}", strings.bluetooth_passkey_label))
+                                    .size(size_body)
+                                    .into(),
+                            );
+                        }
+                        items.push(
+                            row![
+                                Space::new().width(Length::Fill),
+                                components::secondary_button(
+                                    tokens,
+                                    strings.bluetooth_cancel,
+                                    Message::BluetoothAgentCancel,
+                                ),
+                                components::primary_button(
+                                    tokens,
+                                    strings.bluetooth_confirm,
+                                    Message::BluetoothAgentConfirm,
+                                ),
+                            ]
+                            .spacing(spacing.small)
+                            .align_y(Alignment::Center)
+                            .into(),
+                        );
+                    }
+                    AgentPromptKind::Passkey | AgentPromptKind::PinCode => {
+                        let is_passkey = matches!(prompt.kind, AgentPromptKind::Passkey);
+                        let heading = if is_passkey {
+                            format!("{} {}", strings.bluetooth_passkey_prompt, prompt.device)
+                        } else {
+                            format!("{} {}", strings.bluetooth_pin_prompt, prompt.device)
+                        };
+                        let placeholder = if is_passkey {
+                            strings.bluetooth_passkey_placeholder
+                        } else {
+                            strings.bluetooth_pin_placeholder
+                        };
+                        items.push(text(heading).size(size_body).into());
+                        items.push(
+                            components::text_input(
+                                tokens,
+                                placeholder,
+                                &self.bluetooth_prompt_input,
+                            )
+                            .id(self.bluetooth_prompt_input_id.clone())
+                            .on_input(Message::BluetoothPromptInputChanged)
+                            .on_submit(Message::BluetoothAgentSubmit)
+                            .into(),
+                        );
+                        if let Some(error) = &self.bluetooth_prompt_error {
+                            items.push(
+                                text(error.clone())
+                                    .size(size_small)
+                                    .style(move |_| style::colored_text_style(tokens.colors.error))
+                                    .into(),
+                            );
+                        }
+                        items.push(
+                            row![
+                                Space::new().width(Length::Fill),
+                                components::secondary_button(
+                                    tokens,
+                                    strings.bluetooth_cancel,
+                                    Message::BluetoothAgentCancel,
+                                ),
+                                components::primary_button(
+                                    tokens,
+                                    strings.bluetooth_confirm,
+                                    Message::BluetoothAgentSubmit,
+                                ),
+                            ]
+                            .spacing(spacing.small)
+                            .align_y(Alignment::Center)
+                            .into(),
+                        );
+                    }
+                }
+            } else {
+                items.push(
+                    text(strings.bluetooth_devices)
+                        .size(size_small)
+                        .style(move |_| style::muted_text_style(tokens))
+                        .into(),
+                );
+                if snapshot.devices.is_empty() {
+                    items.push(
+                        container(
+                            text(strings.bluetooth_no_devices)
+                                .size(size_body)
+                                .style(move |_| style::muted_text_style(tokens)),
+                        )
+                        .width(Length::Fill)
+                        .height(Length::Fixed(120.0))
+                        .center_x(Length::Fill)
+                        .center_y(Length::Fill)
+                        .into(),
+                    );
+                } else {
+                    let mut rows: Vec<Element<'_, Message>> = Vec::new();
+                    for (index, device) in snapshot.devices.iter().enumerate() {
+                        let state = if device.connected {
+                            strings.bluetooth_connected
+                        } else if device.paired {
+                            strings.bluetooth_paired
+                        } else {
+                            strings.bluetooth_available
+                        };
+                        let secondary = if device.address.is_empty() {
+                            state.to_owned()
+                        } else {
+                            format!("{state} — {}", device.address)
+                        };
+                        rows.push(
+                            components::icon_menu_row(
+                                tokens,
+                                icons::icon_handle(&tokens.icons.bluetooth),
+                                18.0,
+                                device.name.clone(),
+                                Some(secondary),
+                                device.connected,
+                                Message::BluetoothDeviceClicked(index),
+                            )
+                            .into(),
+                        );
+                    }
+                    items.push(
+                        scrollable(column(rows).spacing(spacing.xs).width(Length::Fill))
+                            .height(Length::Fill)
+                            .into(),
+                    );
+                }
+            }
+        }
+        column(items)
+            .spacing(spacing.medium)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn volume_panel_view(&self) -> Element<'_, Message> {
+        let tokens = &self.tokens;
+        let strings = self.strings;
+        let spacing = &tokens.spacing;
+        let size_small = tokens.typography.font_size_small;
+        let snapshot = &self.audio_snapshot;
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
+        if !snapshot.available {
+            items.push(
+                components::banner(
+                    tokens,
+                    strings.status_audio_unavailable.to_owned(),
+                    tokens.colors.error,
+                )
+                .into(),
+            );
+            if let Some(error) = &snapshot.error {
+                items.push(
+                    text(error.clone())
+                        .size(size_small)
+                        .style(move |_| style::muted_text_style(tokens))
+                        .into(),
+                );
+            }
+        } else {
+            let percent = self.volume_slider.round().clamp(0.0, 100.0) as u8;
+            let percent_tokens = tokens.clone();
+            items.push(
+                container(
+                    text(format!("{percent}%"))
+                        .size(tokens.typography.font_size_title)
+                        .style(move |_| style::text_style(&percent_tokens)),
+                )
+                .width(Length::Fill)
+                .center_x(Length::Fill)
+                .into(),
+            );
+            let slider_tokens = tokens.clone();
+            let slider = slider(
+                0.0..=100.0,
+                self.volume_slider,
+                Message::VolumeSliderChanged,
+            )
+            .step(5.0_f32)
+            .on_release(Message::VolumeSliderReleased)
+            .style(move |_, status| volume_slider_style(&slider_tokens, status));
+            let muted = snapshot.muted;
+            let mute_icon = icons::icon_handle(if muted {
+                &tokens.icons.volume_muted
+            } else {
+                &tokens.icons.volume
+            });
+            let mute_button =
+                components::icon_button(tokens, mute_icon, Message::VolumeMuteToggle, muted);
+            items.push(
+                row![slider, mute_button]
+                    .spacing(spacing.small)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill)
+                    .into(),
+            );
+            if muted {
+                items.push(
+                    text(strings.volume_muted)
+                        .size(size_small)
+                        .style(move |_| style::muted_text_style(tokens))
+                        .into(),
+                );
+            }
+            if let Some(error) = &snapshot.error {
+                items.push(
+                    components::banner(
+                        tokens,
+                        format!("{}: {error}", strings.status_error),
+                        tokens.colors.error,
+                    )
+                    .into(),
+                );
+            }
+        }
+        column(items)
+            .spacing(spacing.medium)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
     }
 
     fn launcher_view(&self) -> Element<'_, Message> {
@@ -2638,6 +4589,12 @@ pub fn run_shell(locale: Locale) -> Result<(), String> {
     let (clock_tx, clock_rx) = iced::futures::channel::mpsc::unbounded();
     spawn_clock(clock_tx, locale);
 
+    let (network_tx, network_rx) = spawn_network_service();
+    let (bluetooth_tx, bluetooth_rx, bluetooth_broker) = spawn_bluetooth_service();
+    let (audio_tx, audio_rx) = spawn_audio_service();
+    let desktop_icon_rx = spawn_desktop_icon_service(locale);
+    let (dock_tick_tx, dock_tick_rx) = iced::futures::channel::mpsc::unbounded();
+
     let tokens = FoxyTheme::default();
     let iced_theme = style::iced_theme(&tokens);
     let background = load_background(&config, &tokens);
@@ -2653,10 +4610,16 @@ pub fn run_shell(locale: Locale) -> Result<(), String> {
     let pam_prompt_slot = ChannelSlot::new(pam_prompt_rx);
     let pam_result_slot = ChannelSlot::new(pam_result_rx);
     let lock_tick_slot = ChannelSlot::new(lock_tick_rx);
+    let dock_tick_slot = ChannelSlot::new(dock_tick_rx);
+    let desktop_icon_slot = ChannelSlot::new(desktop_icon_rx);
+    let network_slot = ChannelSlot::new(network_rx);
+    let bluetooth_slot = ChannelSlot::new(bluetooth_rx);
+    let audio_slot = ChannelSlot::new(audio_rx);
 
     let boot = move || {
         let mut launcher = LauncherState::new();
         launcher.results = (0..applications.len()).collect();
+        let dock_entries = resolve_dock_entries(&config, &applications);
         let app = ShellApp {
             shell_events: shell_events.clone(),
             tokens: tokens.clone(),
@@ -2664,6 +4627,7 @@ pub fn run_shell(locale: Locale) -> Result<(), String> {
             strings,
             config: config.clone(),
             applications: applications.clone(),
+            dock_entries,
             launcher,
             wm_state: ShellState::default(),
             wm_commands: wm_command_tx.clone(),
@@ -2692,12 +4656,41 @@ pub fn run_shell(locale: Locale) -> Result<(), String> {
             notification_windows: Vec::new(),
             session_menu_window: None,
             session_menu: SessionMenuState::default(),
+            quick_panel: None,
+            quick_panel_window: None,
+            wifi_join: None,
+            wifi_password_input_id: iced::widget::Id::unique(),
+            bluetooth_prompt: None,
+            bluetooth_prompt_input: String::new(),
+            bluetooth_prompt_error: None,
+            bluetooth_notice: None,
+            bluetooth_prompt_input_id: iced::widget::Id::unique(),
+            volume_slider: 0.0,
+            dock: DockState::default(),
+            dock_margin: None,
+            dock_tick_tx: dock_tick_tx.clone(),
+            dock_tick_slot: dock_tick_slot.clone(),
+            desktop_icons: Vec::new(),
+            desktop_icon_slot: desktop_icon_slot.clone(),
+            desktop_selected: None,
+            desktop_last_click: None,
+            network_tx: network_tx.clone(),
+            network_snapshot: NetworkSnapshot::default(),
+            network_slot: network_slot.clone(),
+            bluetooth_tx: bluetooth_tx.clone(),
+            bluetooth_snapshot: BluetoothSnapshot::default(),
+            bluetooth_slot: bluetooth_slot.clone(),
+            bluetooth_broker: bluetooth_broker.clone(),
+            audio_tx: audio_tx.clone(),
+            audio_snapshot: AudioSnapshot::default(),
+            audio_slot: audio_slot.clone(),
             clock: initial_clock.clone(),
             launcher_input_id: iced::widget::Id::unique(),
             settings_paths: SettingsPaths::from_env(|key| std::env::var_os(key)),
             settings_window: None,
             settings: SettingsWindowState::default(),
             reload_signal: Arc::new(signal_parent_sighup),
+            brightness_step: Arc::new(spawn_brightness_step),
         };
         (app, Task::none())
     };
@@ -2732,6 +4725,7 @@ mod tests {
     use super::*;
     use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
 
     use foxycat_ipc::{OutputInfo, Snapshot, ToplevelInfo, WorkspaceInfo};
     use foxycat_ui::shell::{Anchor, Layer};
@@ -2742,6 +4736,7 @@ mod tests {
             id,
             name: Some(name.to_owned()),
             logical_position: position,
+            logical_size: (1280, 720),
         }
     }
 
@@ -2775,6 +4770,21 @@ mod tests {
         let (pam_prompt_tx, pam_prompt_rx) = iced::futures::channel::mpsc::unbounded();
         let (pam_result_tx, pam_result_rx) = iced::futures::channel::mpsc::unbounded();
         let (lock_tick_tx, lock_tick_rx) = iced::futures::channel::mpsc::unbounded();
+        let (dock_tick_tx, dock_tick_rx) = iced::futures::channel::mpsc::unbounded();
+        let (_desktop_tx, desktop_icon_rx) =
+            iced::futures::channel::mpsc::unbounded::<Vec<DesktopIcon>>();
+        let (_network_update_tx, network_rx) =
+            iced::futures::channel::mpsc::unbounded::<NetworkSnapshot>();
+        let (_bluetooth_update_tx, bluetooth_rx) =
+            iced::futures::channel::mpsc::unbounded::<BluetoothEvent>();
+        let (_audio_update_tx, audio_rx) =
+            iced::futures::channel::mpsc::unbounded::<AudioSnapshot>();
+        let (network_tx, network_rx_cmd) = mpsc::channel::<NetworkCommand>();
+        std::mem::forget(network_rx_cmd);
+        let (bluetooth_tx, bluetooth_rx_cmd) = mpsc::channel::<BluetoothCommand>();
+        std::mem::forget(bluetooth_rx_cmd);
+        let (audio_tx, audio_rx_cmd) = mpsc::channel::<AudioCommand>();
+        std::mem::forget(audio_rx_cmd);
         let applications = vec![
             Application {
                 desktop_id: "app-a".to_owned(),
@@ -2797,12 +4807,15 @@ mod tests {
                 path: None,
             },
         ];
+        let config = ShellConfig::default();
+        let dock_entries = resolve_dock_entries(&config, &applications);
         ShellApp {
             shell_events,
             tokens: tokens.clone(),
             iced_theme,
             strings,
-            config: ShellConfig::default(),
+            config,
+            dock_entries,
             launcher: LauncherState {
                 open: false,
                 query: String::new(),
@@ -2838,6 +4851,34 @@ mod tests {
             notification_windows: Vec::new(),
             session_menu_window: None,
             session_menu: SessionMenuState::default(),
+            quick_panel: None,
+            quick_panel_window: None,
+            wifi_join: None,
+            wifi_password_input_id: iced::widget::Id::unique(),
+            bluetooth_prompt: None,
+            bluetooth_prompt_input: String::new(),
+            bluetooth_prompt_error: None,
+            bluetooth_notice: None,
+            bluetooth_prompt_input_id: iced::widget::Id::unique(),
+            volume_slider: 0.0,
+            dock: DockState::default(),
+            dock_margin: None,
+            dock_tick_tx,
+            dock_tick_slot: ChannelSlot::new(dock_tick_rx),
+            desktop_icons: Vec::new(),
+            desktop_icon_slot: ChannelSlot::new(desktop_icon_rx),
+            desktop_selected: None,
+            desktop_last_click: None,
+            network_tx,
+            network_snapshot: NetworkSnapshot::default(),
+            network_slot: ChannelSlot::new(network_rx),
+            bluetooth_tx,
+            bluetooth_snapshot: BluetoothSnapshot::default(),
+            bluetooth_slot: ChannelSlot::new(bluetooth_rx),
+            bluetooth_broker: AgentBroker::default(),
+            audio_tx,
+            audio_snapshot: AudioSnapshot::default(),
+            audio_slot: ChannelSlot::new(audio_rx),
             clock: DateSnapshot::default(),
             launcher_input_id: iced::widget::Id::unique(),
             settings_paths: SettingsPaths::for_test_root(std::path::Path::new(
@@ -2846,6 +4887,7 @@ mod tests {
             settings_window: None,
             settings: SettingsWindowState::default(),
             reload_signal: Arc::new(|| Ok(())),
+            brightness_step: Arc::new(|_| {}),
         }
     }
 
@@ -2891,7 +4933,7 @@ mod tests {
                 focused_toplevel: None,
             })));
         let _ = app.reconcile_windows();
-        assert_eq!(app.windows.len(), 4);
+        assert_eq!(app.windows.len(), 5);
         assert_eq!(
             app.windows
                 .values()
@@ -2905,6 +4947,13 @@ mod tests {
                 .filter(|role| matches!(role, WindowRole::Panel { .. }))
                 .count(),
             2
+        );
+        assert_eq!(
+            app.windows
+                .values()
+                .filter(|role| matches!(role, WindowRole::Dock { output_id: 2 }))
+                .count(),
+            1
         );
         assert_eq!(app.primary_output_id(), Some(2));
 
@@ -2923,7 +4972,7 @@ mod tests {
         app.outputs.remove(&2);
         let _ = app.reconcile_windows();
         assert_eq!(app.primary_output_id(), Some(1));
-        assert_eq!(app.windows.len(), 2);
+        assert_eq!(app.windows.len(), 3);
     }
 
     /// REQ: FR-SHELL-002, FR-SHELL-004 — workspace clicks send
@@ -3123,7 +5172,7 @@ mod tests {
             notification(2),
         ]));
         assert_eq!(app.notification_windows.len(), 2);
-        assert_eq!(app.windows.len(), 4);
+        assert_eq!(app.windows.len(), 5);
         for (_, window) in &app.notification_windows {
             assert!(matches!(
                 app.windows.get(window),
@@ -3133,10 +5182,10 @@ mod tests {
         let _ = app.update(Message::DismissNotification(1));
         let _ = app.update(Message::Notifications(vec![notification(2)]));
         assert_eq!(app.notification_windows.len(), 1);
-        assert_eq!(app.windows.len(), 3);
+        assert_eq!(app.windows.len(), 4);
         let _ = app.update(Message::Notifications(Vec::new()));
         assert!(app.notification_windows.is_empty());
-        assert_eq!(app.windows.len(), 2);
+        assert_eq!(app.windows.len(), 3);
     }
 
     /// REQ: FR-SHELL-013 — session menu opens on primary output, requires
@@ -3355,8 +5404,8 @@ mod tests {
         assert!(app.lock.windows.is_empty());
         assert_eq!(
             app.windows.len(),
-            3,
-            "background, panel, and still-active toast are reconciled after unlock"
+            4,
+            "background, panel, dock, and still-active toast are reconciled after unlock"
         );
     }
 
@@ -3776,5 +5825,566 @@ mod tests {
         assert!(app.settings_window.is_none());
         let _ = app.update(Message::SessionMenuSettings);
         assert!(app.settings_window.is_none());
+    }
+
+    fn primary_snapshot_with_toplevels(toplevels: Vec<ToplevelInfo>) -> ShellState {
+        ShellState::from_snapshot(Snapshot {
+            workspaces: vec![],
+            outputs: vec![OutputInfo {
+                id: 1,
+                name: "DP-1".to_owned(),
+                primary: true,
+                logical_width: 1280,
+                logical_height: 720,
+                scale: 1.0,
+            }],
+            toplevels,
+            focused_toplevel: None,
+        })
+    }
+
+    /// REQ: FR-SHELL-015/022 — dock resolves built-ins plus pinned desktop
+    /// IDs, creates a bottom-left top-layer hidden surface with no exclusive
+    /// zone, slides up on pointer entry and down after leave, ignores stale
+    /// ticks, and activates/focuses entries.
+    #[test]
+    fn dock_entries_reveal_slide_and_activation() {
+        let mut app = test_app();
+        app.config.dock.pinned = vec![
+            "app-b".to_owned(),
+            "app-a".to_owned(),
+            "app-b".to_owned(),
+            "missing.desktop".to_owned(),
+        ];
+        app.dock_entries = resolve_dock_entries(&app.config, &app.applications);
+        assert_eq!(
+            app.dock_entries,
+            vec![
+                DockEntryKind::Terminal,
+                DockEntryKind::Files,
+                DockEntryKind::Settings,
+                DockEntryKind::Application(1),
+                DockEntryKind::Application(0),
+            ]
+        );
+        app.outputs.insert(1, output_snapshot(1, "DP-1", (0, 0)));
+        let _ = app.reconcile_windows();
+        let dock_window = app
+            .windows
+            .iter()
+            .find_map(|(window, role)| {
+                matches!(role, WindowRole::Dock { output_id: 1 }).then_some(*window)
+            })
+            .expect("dock window");
+        let settings = app.dock_layer_settings(1, 1280);
+        assert_eq!(settings.layer, Layer::Top);
+        assert_eq!(settings.keyboard_interactivity, KeyboardInteractivity::None);
+        assert_eq!(settings.exclusive_zone, None);
+        assert!(settings.anchor.contains(Anchor::Bottom));
+        assert!(settings.anchor.contains(Anchor::Left));
+        assert_eq!(
+            settings.size,
+            LayerSize::px(app.dock_width(1280), DOCK_HEIGHT as u32)
+        );
+        let hidden = app.dock_margin.expect("hidden margin");
+        assert_eq!(
+            hidden.bottom,
+            -(DOCK_HEIGHT as i32 - DOCK_REVEAL_STRIP as i32)
+        );
+        assert!(hidden.left > 0);
+        let _ = app.view(dock_window);
+
+        let _ = app.update(Message::DockPointerEntered);
+        assert!(app.dock.hovered);
+        let slide_generation = app.dock.slide_generation;
+        for _ in 0..DOCK_SLIDE_FRAMES {
+            let _ = app.update(Message::DockTick(DockTick {
+                generation: slide_generation,
+                kind: DockTickKind::SlideUp,
+            }));
+        }
+        assert_eq!(app.dock.progress, 1.0);
+        assert_eq!(app.dock_margin.expect("shown margin").bottom, 8);
+        let _ = app.view(dock_window);
+
+        let _ = app.update(Message::DockPointerLeft);
+        assert!(!app.dock.hovered);
+        let hide_generation = app.dock.hide_generation;
+        let old_slide_generation = app.dock.slide_generation;
+        let _ = app.update(Message::DockTick(DockTick {
+            generation: old_slide_generation,
+            kind: DockTickKind::SlideUp,
+        }));
+        assert_eq!(app.dock.progress, 1.0, "stale slide tick ignored");
+        let _ = app.update(Message::DockTick(DockTick {
+            generation: hide_generation,
+            kind: DockTickKind::Hide,
+        }));
+        assert!(app.dock.slide_generation > old_slide_generation);
+        let slide_down = app.dock.slide_generation;
+        for _ in 0..DOCK_SLIDE_FRAMES {
+            let _ = app.update(Message::DockTick(DockTick {
+                generation: slide_down,
+                kind: DockTickKind::SlideDown,
+            }));
+        }
+        assert_eq!(app.dock.progress, 0.0);
+        assert_eq!(
+            app.dock_margin.expect("hidden again").bottom,
+            -(DOCK_HEIGHT as i32 - DOCK_REVEAL_STRIP as i32)
+        );
+        // Entering again cancels a pending hide tick.
+        let _ = app.update(Message::DockPointerEntered);
+        let active_hover_generation = app.dock.hide_generation;
+        let _ = app.update(Message::DockPointerLeft);
+        let _ = app.update(Message::DockPointerEntered);
+        let _ = app.update(Message::DockTick(DockTick {
+            generation: active_hover_generation,
+            kind: DockTickKind::Hide,
+        }));
+        assert!(app.dock.hovered);
+        assert_eq!(app.dock.progress, 0.0, "hide cancelled while hovered");
+
+        // Existing matching toplevel is focused instead of launching another.
+        app.wm_state = primary_snapshot_with_toplevels(vec![ToplevelInfo {
+            id: 11,
+            app_id: "foxycat-terminal".to_owned(),
+            title: "Terminal".to_owned(),
+            workspace_id: None,
+        }]);
+        let (wm_commands, mut wm_rx) = iced::futures::channel::mpsc::unbounded();
+        app.wm_commands = wm_commands;
+        let _ = app.update(Message::DockEntryActivated(0));
+        assert_eq!(wm_rx.try_recv(), Ok(WmIpcCommand::FocusToplevel(11)));
+        // Pinned application with matching app_id focuses via IPC.
+        app.wm_state = primary_snapshot_with_toplevels(vec![ToplevelInfo {
+            id: 12,
+            app_id: "app-b".to_owned(),
+            title: "Beta".to_owned(),
+            workspace_id: None,
+        }]);
+        let _ = app.update(Message::DockEntryActivated(3));
+        assert_eq!(wm_rx.try_recv(), Ok(WmIpcCommand::FocusToplevel(12)));
+        // Settings entry opens the single settings window (or focuses it).
+        let _ = app.update(Message::DockEntryActivated(2));
+        assert!(app.settings_window.is_some());
+
+        // Locking closes/hides the dock and resets its progress.
+        let _ = app.update(Message::Control(ControlCommand::Lock));
+        assert_eq!(app.lock.phase, LockPhase::Requesting);
+        assert!(
+            app.windows
+                .values()
+                .all(|role| !matches!(role, WindowRole::Dock { .. }))
+        );
+        assert_eq!(app.dock.progress, 0.0);
+        assert!(!app.dock.hovered);
+
+        // Dock disabled in config removes the surface.
+        let mut app = test_app();
+        app.config.dock.enabled = false;
+        app.outputs.insert(1, output_snapshot(1, "DP-1", (0, 0)));
+        let _ = app.reconcile_windows();
+        assert!(
+            app.windows
+                .values()
+                .all(|role| !matches!(role, WindowRole::Dock { .. }))
+        );
+    }
+
+    /// REQ: FR-SHELL-023 — desktop icons render on the primary background,
+    /// single click selects, double click opens (failure reports via toast),
+    /// refresh preserves selection by path and clears missing items.
+    #[test]
+    fn desktop_icons_select_double_click_and_refresh() {
+        let mut app = test_app();
+        app.outputs.insert(1, output_snapshot(1, "DP-1", (0, 0)));
+        let _ = app.reconcile_windows();
+        let background = app
+            .windows
+            .iter()
+            .find_map(|(window, role)| {
+                matches!(role, WindowRole::Background { output_id: 1 }).then_some(*window)
+            })
+            .unwrap();
+        let icons = vec![
+            DesktopIcon {
+                label: "Missing".to_owned(),
+                path: std::path::PathBuf::from("/tmp/missing.desktop"),
+                kind: DesktopIconKind::Application(Application {
+                    desktop_id: "missing.desktop".to_owned(),
+                    name: "Missing".to_owned(),
+                    comment: None,
+                    keywords: vec![],
+                    exec: vec!["/no/such/foxycat-app-binary".to_owned()],
+                    icon: None,
+                    terminal: false,
+                    path: None,
+                }),
+            },
+            DesktopIcon {
+                label: "Folder".to_owned(),
+                path: std::path::PathBuf::from("/tmp/Folder"),
+                kind: DesktopIconKind::Directory,
+            },
+        ];
+        let _ = app.update(Message::DesktopIcons(icons.clone()));
+        assert_eq!(app.desktop_icons, icons);
+        let _ = app.view(background);
+        let _ = app.update(Message::DesktopIconClicked(1));
+        assert_eq!(app.desktop_selected, Some(1));
+        // Double click on the missing application reports an error via the
+        // notification hub without launching a real program or panicking.
+        let _ = app.update(Message::DesktopIconClicked(0));
+        let _ = app.update(Message::DesktopIconClicked(0));
+        assert!(
+            app.notification_hub
+                .views()
+                .iter()
+                .any(|view| view.summary == app.strings.desktop_open_failed),
+            "failed desktop open shows localized toast"
+        );
+        // Selection is tracked by path across refreshes.
+        app.desktop_selected = Some(1);
+        let _ = app.update(Message::DesktopIcons(vec![
+            icons[1].clone(),
+            DesktopIcon {
+                label: "Notes".to_owned(),
+                path: std::path::PathBuf::from("/tmp/notes.txt"),
+                kind: DesktopIconKind::File,
+            },
+        ]));
+        assert_eq!(app.desktop_selected, Some(0));
+        let _ = app.update(Message::DesktopIcons(Vec::new()));
+        assert_eq!(app.desktop_selected, None);
+        assert_eq!(app.desktop_last_click, None);
+        let _ = app.view(background);
+    }
+
+    /// REQ: FR-SHELL-024..027 — quick panels open one at a time, send Wi-Fi/
+    /// Bluetooth/audio commands with redacted/cleared passwords, render all
+    /// available/unavailable states, close on Escape/lock, and stop Bluetooth
+    /// discovery on close.
+    #[test]
+    fn quick_panels_wifi_bluetooth_volume_and_commands() {
+        let mut app = test_app();
+        app.outputs.insert(1, output_snapshot(1, "DP-1", (0, 0)));
+        let (network_tx, network_rx) = mpsc::channel();
+        app.network_tx = network_tx;
+        let (bluetooth_tx, bluetooth_rx) = mpsc::channel();
+        app.bluetooth_tx = bluetooth_tx;
+        let (audio_tx, audio_rx) = mpsc::channel();
+        app.audio_tx = audio_tx;
+        app.network_snapshot = NetworkSnapshot {
+            available: true,
+            enabled: true,
+            connected_ssid: Some("Home".to_owned()),
+            networks: vec![
+                crate::network::WifiNetwork {
+                    ssid: "Cafe".to_owned(),
+                    strength: 80,
+                    secured: false,
+                    active: false,
+                },
+                crate::network::WifiNetwork {
+                    ssid: "Home".to_owned(),
+                    strength: 60,
+                    secured: true,
+                    active: true,
+                },
+                crate::network::WifiNetwork {
+                    ssid: "Office".to_owned(),
+                    strength: 50,
+                    secured: true,
+                    active: false,
+                },
+            ],
+            error: None,
+        };
+        let _ = app.reconcile_windows();
+        let panel_window = app
+            .windows
+            .iter()
+            .find_map(|(window, role)| {
+                matches!(role, WindowRole::Panel { output_id: 1 }).then_some(*window)
+            })
+            .unwrap();
+        let _ = app.view(panel_window);
+
+        let _ = app.update(Message::QuickPanelRequested(QuickPanelKind::Wifi));
+        assert_eq!(app.quick_panel, Some(QuickPanelKind::Wifi));
+        let wifi_window = app.quick_panel_window.expect("wifi panel window");
+        assert!(matches!(
+            app.windows.get(&wifi_window),
+            Some(WindowRole::QuickPanel {
+                output_id: 1,
+                kind: QuickPanelKind::Wifi
+            })
+        ));
+        assert_eq!(network_rx.try_recv(), Ok(NetworkCommand::Refresh));
+        let _ = app.view(wifi_window);
+        let _ = app.view(panel_window);
+
+        // Secured network prompts for password and clears it on submit.
+        let _ = app.update(Message::WifiNetworkClicked(2));
+        assert_eq!(
+            app.wifi_join.as_ref().map(|join| join.ssid.as_str()),
+            Some("Office")
+        );
+        let _ = app.update(Message::WifiPasswordChanged("s3cret".to_owned()));
+        let debug = format!("{:?}", app.wifi_join.as_ref().unwrap());
+        assert!(!debug.contains("s3cret"), "{debug}");
+        let _ = app.view(wifi_window);
+        let _ = app.update(Message::WifiJoinSubmit);
+        assert!(app.wifi_join.is_none(), "password state cleared on submit");
+        assert_eq!(
+            network_rx.try_recv(),
+            Ok(NetworkCommand::Connect {
+                ssid: "Office".to_owned(),
+                password: "s3cret".to_owned(),
+                secured: true,
+            })
+        );
+
+        // Open network connects immediately.
+        let _ = app.update(Message::WifiNetworkClicked(0));
+        assert_eq!(
+            network_rx.try_recv(),
+            Ok(NetworkCommand::Connect {
+                ssid: "Cafe".to_owned(),
+                password: String::new(),
+                secured: false,
+            })
+        );
+        let _ = app.update(Message::WifiToggle);
+        assert_eq!(network_rx.try_recv(), Ok(NetworkCommand::SetEnabled(false)));
+        let _ = app.update(Message::WifiScan);
+        assert_eq!(network_rx.try_recv(), Ok(NetworkCommand::Scan));
+        let _ = app.update(Message::WifiDisconnect);
+        assert_eq!(network_rx.try_recv(), Ok(NetworkCommand::Disconnect));
+
+        // Password is cleared on panel close/switch.
+        let _ = app.update(Message::WifiNetworkClicked(2));
+        let _ = app.update(Message::WifiPasswordChanged("secret".to_owned()));
+        app.bluetooth_snapshot = BluetoothSnapshot {
+            available: true,
+            adapter_path: Some("/org/bluez/hci0".to_owned()),
+            adapter_name: "miku".to_owned(),
+            address: "AA:BB:CC:DD:EE:FF".to_owned(),
+            powered: true,
+            discovering: false,
+            devices: vec![
+                crate::bluetooth::BluetoothDevice {
+                    path: "/dev/1".to_owned(),
+                    name: "Keyboard".to_owned(),
+                    address: "11".to_owned(),
+                    paired: true,
+                    connected: true,
+                },
+                crate::bluetooth::BluetoothDevice {
+                    path: "/dev/2".to_owned(),
+                    name: "Headset".to_owned(),
+                    address: "22".to_owned(),
+                    paired: true,
+                    connected: false,
+                },
+                crate::bluetooth::BluetoothDevice {
+                    path: "/dev/3".to_owned(),
+                    name: "Speaker".to_owned(),
+                    address: "33".to_owned(),
+                    paired: false,
+                    connected: false,
+                },
+            ],
+            error: None,
+        };
+        let _ = app.update(Message::QuickPanelRequested(QuickPanelKind::Bluetooth));
+        assert!(app.wifi_join.is_none(), "switching panel drops password");
+        assert_eq!(app.quick_panel, Some(QuickPanelKind::Bluetooth));
+        let bluetooth_window = app.quick_panel_window.expect("bluetooth window");
+        assert!(matches!(
+            app.windows.get(&bluetooth_window),
+            Some(WindowRole::QuickPanel {
+                output_id: 1,
+                kind: QuickPanelKind::Bluetooth
+            })
+        ));
+        assert_eq!(bluetooth_rx.try_recv(), Ok(BluetoothCommand::Refresh));
+        let _ = app.view(bluetooth_window);
+
+        let _ = app.update(Message::BluetoothTogglePower);
+        assert_eq!(
+            bluetooth_rx.try_recv(),
+            Ok(BluetoothCommand::SetPowered(false))
+        );
+        let _ = app.update(Message::BluetoothToggleScan);
+        assert_eq!(
+            bluetooth_rx.try_recv(),
+            Ok(BluetoothCommand::SetDiscovering(true))
+        );
+        let _ = app.update(Message::BluetoothDeviceClicked(0));
+        assert_eq!(
+            bluetooth_rx.try_recv(),
+            Ok(BluetoothCommand::Disconnect("/dev/1".to_owned()))
+        );
+        let _ = app.update(Message::BluetoothDeviceClicked(1));
+        assert_eq!(
+            bluetooth_rx.try_recv(),
+            Ok(BluetoothCommand::Connect("/dev/2".to_owned()))
+        );
+        let _ = app.update(Message::BluetoothDeviceClicked(2));
+        assert_eq!(
+            bluetooth_rx.try_recv(),
+            Ok(BluetoothCommand::Pair("/dev/3".to_owned()))
+        );
+
+        // Prompt events: confirm/passkey/notice/cancel render and clear.
+        let _ = app.update(Message::Bluetooth(BluetoothEvent::Prompt(
+            BluetoothPrompt {
+                id: 1,
+                device: "Keyboard".to_owned(),
+                kind: AgentPromptKind::Confirm {
+                    passkey: Some(123456),
+                    service: false,
+                },
+            },
+        )));
+        assert!(app.bluetooth_prompt.is_some());
+        let _ = app.view(bluetooth_window);
+        let _ = app.update(Message::BluetoothAgentConfirm);
+        assert!(app.bluetooth_prompt.is_none());
+
+        let _ = app.update(Message::Bluetooth(BluetoothEvent::Prompt(
+            BluetoothPrompt {
+                id: 2,
+                device: "Keyboard".to_owned(),
+                kind: AgentPromptKind::Passkey,
+            },
+        )));
+        let _ = app.view(bluetooth_window);
+        let _ = app.update(Message::BluetoothPromptInputChanged("abc".to_owned()));
+        let _ = app.update(Message::BluetoothAgentSubmit);
+        assert!(app.bluetooth_prompt_error.is_some());
+        let _ = app.update(Message::BluetoothPromptInputChanged("123456".to_owned()));
+        let _ = app.update(Message::BluetoothAgentSubmit);
+        assert!(app.bluetooth_prompt.is_none());
+        assert!(app.bluetooth_prompt_error.is_none());
+
+        let _ = app.update(Message::Bluetooth(BluetoothEvent::Notice(
+            BluetoothNoticeKind::Passkey(999),
+        )));
+        assert!(app.bluetooth_notice.is_some());
+        let _ = app.update(Message::Bluetooth(BluetoothEvent::PromptCancelled));
+        assert!(app.bluetooth_prompt.is_none());
+
+        // Panel close stops discovery and removes the overlay.
+        app.bluetooth_snapshot.discovering = true;
+        let _ = app.update(Message::KeyPressed {
+            window: bluetooth_window,
+            key: ShellKey::Escape,
+        });
+        assert_eq!(
+            bluetooth_rx.try_recv(),
+            Ok(BluetoothCommand::SetDiscovering(false))
+        );
+        assert!(app.quick_panel.is_none());
+        assert!(app.quick_panel_window.is_none());
+        assert!(
+            app.windows
+                .values()
+                .all(|role| !matches!(role, WindowRole::QuickPanel { .. }))
+        );
+
+        // Volume panel: slider/mute commands and snapshots.
+        app.audio_snapshot = AudioSnapshot {
+            available: true,
+            volume_percent: 40,
+            muted: false,
+            error: None,
+        };
+        let _ = app.update(Message::Audio(app.audio_snapshot.clone()));
+        assert_eq!(app.volume_slider, 40.0);
+        let _ = app.update(Message::QuickPanelRequested(QuickPanelKind::Volume));
+        assert_eq!(app.quick_panel, Some(QuickPanelKind::Volume));
+        let volume_window = app.quick_panel_window.expect("volume window");
+        assert_eq!(audio_rx.try_recv(), Ok(AudioCommand::Refresh));
+        let _ = app.view(volume_window);
+        let _ = app.update(Message::VolumeSliderChanged(65.0));
+        let _ = app.update(Message::VolumeSliderReleased);
+        assert_eq!(audio_rx.try_recv(), Ok(AudioCommand::SetVolume(65)));
+        let _ = app.update(Message::VolumeMuteToggle);
+        assert_eq!(audio_rx.try_recv(), Ok(AudioCommand::ToggleMute));
+
+        // Unavailable states render safely for each panel.
+        app.network_snapshot.available = false;
+        app.bluetooth_snapshot.available = false;
+        app.audio_snapshot.available = false;
+        for kind in [
+            QuickPanelKind::Wifi,
+            QuickPanelKind::Bluetooth,
+            QuickPanelKind::Volume,
+        ] {
+            let _ = app.update(Message::QuickPanelRequested(kind));
+            let window = app.quick_panel_window.expect("panel window");
+            let _ = app.view(window);
+        }
+
+        // Escape closes; lock also closes and docks are hidden.
+        let open_window = app.quick_panel_window.unwrap();
+        let _ = app.update(Message::KeyPressed {
+            window: open_window,
+            key: ShellKey::Escape,
+        });
+        assert!(app.quick_panel.is_none());
+        let _ = app.update(Message::QuickPanelRequested(QuickPanelKind::Wifi));
+        let _ = app.update(Message::Control(ControlCommand::Lock));
+        assert!(app.quick_panel.is_none());
+        assert!(app.quick_panel_window.is_none());
+        assert!(
+            app.windows
+                .values()
+                .all(|role| !matches!(role, WindowRole::Dock { .. }))
+        );
+
+        // Launcher/session menu opening closes an existing quick panel.
+        let mut app = test_app();
+        app.outputs.insert(1, output_snapshot(1, "DP-1", (0, 0)));
+        let _ = app.update(Message::QuickPanelRequested(QuickPanelKind::Volume));
+        assert!(app.quick_panel.is_some());
+        let _ = app.update(Message::ToggleLauncher);
+        assert!(app.quick_panel.is_none());
+        assert!(app.launcher.open);
+        let _ = app.update(Message::ToggleLauncher);
+        let _ = app.update(Message::QuickPanelRequested(QuickPanelKind::Volume));
+        let _ = app.update(Message::SessionMenuRequested);
+        assert!(app.quick_panel.is_none());
+        assert!(app.session_menu.open);
+    }
+
+    /// REQ: FR-SHELL-014/027/028 — control actions dispatch audio commands and
+    /// brightness steps asynchronously via the injected hook even while locked.
+    #[test]
+    fn control_media_actions_dispatch() {
+        let mut app = test_app();
+        let (audio_tx, audio_rx) = mpsc::channel();
+        app.audio_tx = audio_tx;
+        let brightness_calls = Arc::new(Mutex::new(Vec::new()));
+        let calls = brightness_calls.clone();
+        app.brightness_step = Arc::new(move |delta| {
+            calls.lock().unwrap().push(delta);
+        });
+        let _ = app.update(Message::Control(ControlCommand::VolumeUp));
+        assert_eq!(audio_rx.try_recv(), Ok(AudioCommand::Adjust(1)));
+        let _ = app.update(Message::Control(ControlCommand::VolumeDown));
+        assert_eq!(audio_rx.try_recv(), Ok(AudioCommand::Adjust(-1)));
+        let _ = app.update(Message::Control(ControlCommand::VolumeMute));
+        assert_eq!(audio_rx.try_recv(), Ok(AudioCommand::ToggleMute));
+        let _ = app.update(Message::Control(ControlCommand::BrightnessUp));
+        let _ = app.update(Message::Control(ControlCommand::BrightnessDown));
+        assert_eq!(*brightness_calls.lock().unwrap(), vec![1, -1]);
+        // Media controls still dispatch while locked.
+        app.lock.phase = LockPhase::Locked;
+        let _ = app.update(Message::Control(ControlCommand::VolumeMute));
+        assert_eq!(audio_rx.try_recv(), Ok(AudioCommand::ToggleMute));
     }
 }
