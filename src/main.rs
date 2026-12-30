@@ -11,8 +11,28 @@ enum CliAction {
     Run,
     ToggleLauncher,
     Lock,
+    VolumeUp,
+    VolumeDown,
+    VolumeMute,
+    BrightnessUp,
+    BrightnessDown,
     Help,
     Version,
+}
+
+impl CliAction {
+    fn control_action(self) -> Option<ControlAction> {
+        Some(match self {
+            Self::ToggleLauncher => ControlAction::ToggleLauncher,
+            Self::Lock => ControlAction::Lock,
+            Self::VolumeUp => ControlAction::VolumeUp,
+            Self::VolumeDown => ControlAction::VolumeDown,
+            Self::VolumeMute => ControlAction::VolumeMute,
+            Self::BrightnessUp => ControlAction::BrightnessUp,
+            Self::BrightnessDown => ControlAction::BrightnessDown,
+            Self::Run | Self::Help | Self::Version => return None,
+        })
+    }
 }
 
 fn parse_args(args: &[String]) -> Result<CliAction, String> {
@@ -20,9 +40,17 @@ fn parse_args(args: &[String]) -> Result<CliAction, String> {
         [] => Ok(CliAction::Run),
         [flag] if flag == "--toggle-launcher" => Ok(CliAction::ToggleLauncher),
         [flag] if flag == "--lock" => Ok(CliAction::Lock),
+        [flag] if flag == "--volume-up" => Ok(CliAction::VolumeUp),
+        [flag] if flag == "--volume-down" => Ok(CliAction::VolumeDown),
+        [flag] if flag == "--volume-mute" => Ok(CliAction::VolumeMute),
+        [flag] if flag == "--brightness-up" => Ok(CliAction::BrightnessUp),
+        [flag] if flag == "--brightness-down" => Ok(CliAction::BrightnessDown),
         [flag] if flag == "--help" || flag == "-h" => Ok(CliAction::Help),
         [flag] if flag == "--version" || flag == "-V" => Ok(CliAction::Version),
-        _ => Err("usage: foxycat-shell [--toggle-launcher|--lock|--help|--version]".to_owned()),
+        _ => Err(
+            "usage: foxycat-shell [--toggle-launcher|--lock|--volume-up|--volume-down|--volume-mute|--brightness-up|--brightness-down|--help|--version]"
+                .to_owned(),
+        ),
     }
 }
 
@@ -32,6 +60,11 @@ Usage:
   foxycat-shell                    Run the desktop shell (single primary instance)
   foxycat-shell --toggle-launcher  Toggle the running shell's launcher and exit
   foxycat-shell --lock             Ask the running shell to lock and exit
+  foxycat-shell --volume-up        Raise the default output volume by 5%
+  foxycat-shell --volume-down      Lower the default output volume by 5%
+  foxycat-shell --volume-mute      Toggle default output mute
+  foxycat-shell --brightness-up    Raise screen brightness by about 5%
+  foxycat-shell --brightness-down  Lower screen brightness by about 5%
   foxycat-shell --help             Show this help
   foxycat-shell --version          Show version
 ";
@@ -71,11 +104,9 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        CliAction::ToggleLauncher | CliAction::Lock => {
-            let control_action = if action == CliAction::ToggleLauncher {
-                ControlAction::ToggleLauncher
-            } else {
-                ControlAction::Lock
+        _ => {
+            let Some(control_action) = action.control_action() else {
+                return ExitCode::FAILURE;
             };
             match zbus::block_on(call_control(None, control_action)) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -106,6 +137,23 @@ mod tests {
             Ok(CliAction::ToggleLauncher)
         );
         assert_eq!(parse_args(&args(&["--lock"])), Ok(CliAction::Lock));
+        assert_eq!(parse_args(&args(&["--volume-up"])), Ok(CliAction::VolumeUp));
+        assert_eq!(
+            parse_args(&args(&["--volume-down"])),
+            Ok(CliAction::VolumeDown)
+        );
+        assert_eq!(
+            parse_args(&args(&["--volume-mute"])),
+            Ok(CliAction::VolumeMute)
+        );
+        assert_eq!(
+            parse_args(&args(&["--brightness-up"])),
+            Ok(CliAction::BrightnessUp)
+        );
+        assert_eq!(
+            parse_args(&args(&["--brightness-down"])),
+            Ok(CliAction::BrightnessDown)
+        );
         assert_eq!(parse_args(&args(&["--help"])), Ok(CliAction::Help));
         assert_eq!(parse_args(&args(&["-h"])), Ok(CliAction::Help));
         assert_eq!(parse_args(&args(&["--version"])), Ok(CliAction::Version));

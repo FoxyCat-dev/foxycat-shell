@@ -19,6 +19,11 @@ pub const CONTROL_INTERFACE: &str = "org.foxycat.Shell1";
 pub enum ControlAction {
     ToggleLauncher,
     Lock,
+    VolumeUp,
+    VolumeDown,
+    VolumeMute,
+    BrightnessUp,
+    BrightnessDown,
 }
 
 impl ControlAction {
@@ -26,6 +31,11 @@ impl ControlAction {
         match self {
             Self::ToggleLauncher => "ToggleLauncher",
             Self::Lock => "Lock",
+            Self::VolumeUp => "VolumeUp",
+            Self::VolumeDown => "VolumeDown",
+            Self::VolumeMute => "VolumeMute",
+            Self::BrightnessUp => "BrightnessUp",
+            Self::BrightnessDown => "BrightnessDown",
         }
     }
 }
@@ -34,6 +44,11 @@ impl ControlAction {
 pub enum ControlCommand {
     ToggleLauncher,
     Lock,
+    VolumeUp,
+    VolumeDown,
+    VolumeMute,
+    BrightnessUp,
+    BrightnessDown,
 }
 
 #[derive(Clone)]
@@ -59,6 +74,31 @@ impl ShellControl {
     #[zbus(name = "Lock")]
     async fn lock(&self) -> zbus::fdo::Result<()> {
         self.dispatch(ControlCommand::Lock)
+    }
+
+    #[zbus(name = "VolumeUp")]
+    async fn volume_up(&self) -> zbus::fdo::Result<()> {
+        self.dispatch(ControlCommand::VolumeUp)
+    }
+
+    #[zbus(name = "VolumeDown")]
+    async fn volume_down(&self) -> zbus::fdo::Result<()> {
+        self.dispatch(ControlCommand::VolumeDown)
+    }
+
+    #[zbus(name = "VolumeMute")]
+    async fn volume_mute(&self) -> zbus::fdo::Result<()> {
+        self.dispatch(ControlCommand::VolumeMute)
+    }
+
+    #[zbus(name = "BrightnessUp")]
+    async fn brightness_up(&self) -> zbus::fdo::Result<()> {
+        self.dispatch(ControlCommand::BrightnessUp)
+    }
+
+    #[zbus(name = "BrightnessDown")]
+    async fn brightness_down(&self) -> zbus::fdo::Result<()> {
+        self.dispatch(ControlCommand::BrightnessDown)
     }
 }
 
@@ -168,6 +208,14 @@ mod tests {
             "ToggleLauncher"
         );
         assert_eq!(ControlAction::Lock.method_name(), "Lock");
+        assert_eq!(ControlAction::VolumeUp.method_name(), "VolumeUp");
+        assert_eq!(ControlAction::VolumeDown.method_name(), "VolumeDown");
+        assert_eq!(ControlAction::VolumeMute.method_name(), "VolumeMute");
+        assert_eq!(ControlAction::BrightnessUp.method_name(), "BrightnessUp");
+        assert_eq!(
+            ControlAction::BrightnessDown.method_name(),
+            "BrightnessDown"
+        );
         assert_eq!(CONTROL_SERVICE_NAME, "org.foxycat.Shell1");
         assert_eq!(CONTROL_OBJECT_PATH, "/org/foxycat/Shell1");
     }

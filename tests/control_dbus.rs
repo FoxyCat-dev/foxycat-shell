@@ -130,8 +130,20 @@ fn control_service_single_instance_and_cli_delivery() {
         next_command(&mut service.commands),
         ControlCommand::ToggleLauncher
     );
-    zbus::block_on(call_control(Some(&address), ControlAction::Lock)).unwrap();
-    assert_eq!(next_command(&mut service.commands), ControlCommand::Lock);
+    for (action, expected) in [
+        (ControlAction::Lock, ControlCommand::Lock),
+        (ControlAction::VolumeUp, ControlCommand::VolumeUp),
+        (ControlAction::VolumeDown, ControlCommand::VolumeDown),
+        (ControlAction::VolumeMute, ControlCommand::VolumeMute),
+        (ControlAction::BrightnessUp, ControlCommand::BrightnessUp),
+        (
+            ControlAction::BrightnessDown,
+            ControlCommand::BrightnessDown,
+        ),
+    ] {
+        zbus::block_on(call_control(Some(&address), action)).unwrap();
+        assert_eq!(next_command(&mut service.commands), expected);
+    }
 
     // A second primary instance cannot acquire the service name.
     let (duplicate_tx, _duplicate_rx) = unbounded();
@@ -145,6 +157,11 @@ fn control_service_single_instance_and_cli_delivery() {
     for (flag, expected) in [
         ("--toggle-launcher", ControlCommand::ToggleLauncher),
         ("--lock", ControlCommand::Lock),
+        ("--volume-up", ControlCommand::VolumeUp),
+        ("--volume-down", ControlCommand::VolumeDown),
+        ("--volume-mute", ControlCommand::VolumeMute),
+        ("--brightness-up", ControlCommand::BrightnessUp),
+        ("--brightness-down", ControlCommand::BrightnessDown),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_foxycat-shell"))
             .arg(flag)

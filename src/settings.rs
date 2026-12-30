@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use toml::Value;
 use toml_edit::{DocumentMut, Item, Table, value};
 
-pub const KNOWN_ACTIONS: [&str; 15] = [
+pub const KNOWN_ACTIONS: [&str; 20] = [
     "spawn_terminal",
     "spawn_files",
     "toggle_launcher",
@@ -34,9 +34,14 @@ pub const KNOWN_ACTIONS: [&str; 15] = [
     "snap_right",
     "toggle_maximize",
     "restore_or_minimize",
+    "volume_down",
+    "volume_up",
+    "volume_mute",
+    "brightness_down",
+    "brightness_up",
 ];
 
-pub const DEFAULT_KEYBINDINGS: [(&str, &str); 15] = [
+pub const DEFAULT_KEYBINDINGS: [(&str, &str); 20] = [
     ("spawn_terminal", "Super+Return"),
     ("spawn_files", "Super+E"),
     ("toggle_launcher", "Super+Space"),
@@ -52,6 +57,11 @@ pub const DEFAULT_KEYBINDINGS: [(&str, &str); 15] = [
     ("snap_right", "Super+Right"),
     ("toggle_maximize", "Super+Up"),
     ("restore_or_minimize", "Super+Down"),
+    ("volume_down", "XF86AudioLowerVolume"),
+    ("volume_up", "XF86AudioRaiseVolume"),
+    ("volume_mute", "XF86AudioMute"),
+    ("brightness_down", "XF86MonBrightnessDown"),
+    ("brightness_up", "XF86MonBrightnessUp"),
 ];
 
 static SETTINGS_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -297,11 +307,17 @@ pub fn load_settings_form(
 
 fn parse_chord_parts(chord: &str) -> Result<(Vec<&'static str>, String), ()> {
     let mut parts: Vec<&str> = chord.split('+').collect();
-    if parts.len() < 2 {
-        return Err(());
-    }
     let key = parts.pop().ok_or(())?;
     if key.is_empty() || key.chars().any(char::is_whitespace) {
+        return Err(());
+    }
+    if parts.is_empty() {
+        if key
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("XF86"))
+        {
+            return Ok((Vec::new(), key.to_owned()));
+        }
         return Err(());
     }
     let mut modifiers: Vec<&'static str> = Vec::new();
@@ -387,7 +403,9 @@ pub fn validate_settings(paths: &SettingsPaths, edits: &SettingsEdits) -> Settin
         }
         match normalize_chord(chord) {
             Ok(normalized) => normalized_chords
-                .entry(normalized)
+                // D-Bus/WM keysym matching is ASCII case-insensitive, so
+                // duplicate detection uses a case-folded canonical chord.
+                .entry(normalized.to_ascii_lowercase())
                 .or_default()
                 .push(action.to_owned()),
             Err(error) => {
@@ -732,6 +750,36 @@ mod tests {
         let errors = validate_settings(&paths, &edits);
         assert_eq!(
             errors.keybindings.get("close_window"),
+            Some(&SettingsChordError::InvalidSyntax)
+        );
+
+        // FR-WM-020 standalone XF86 media keys are valid, while modifierless
+        // normal keys remain rejected and duplicate detection is case-insensitive.
+        assert_eq!(
+            normalize_chord("XF86AudioRaiseVolume").unwrap(),
+            "XF86AudioRaiseVolume"
+        );
+        assert_eq!(normalize_chord("a"), Err(SettingsChordError::InvalidSyntax));
+        let mut edits = SettingsEdits::default();
+        edits
+            .keybindings
+            .insert("volume_up".to_owned(), "xf86AudioMute".to_owned());
+        let errors = validate_settings(&paths, &edits);
+        assert_eq!(
+            errors.keybindings.get("volume_up"),
+            Some(&SettingsChordError::Duplicate)
+        );
+        assert_eq!(
+            errors.keybindings.get("volume_mute"),
+            Some(&SettingsChordError::Duplicate)
+        );
+        let mut edits = SettingsEdits::default();
+        edits
+            .keybindings
+            .insert("snap_left".to_owned(), "A".to_owned());
+        let errors = validate_settings(&paths, &edits);
+        assert_eq!(
+            errors.keybindings.get("snap_left"),
             Some(&SettingsChordError::InvalidSyntax)
         );
 
