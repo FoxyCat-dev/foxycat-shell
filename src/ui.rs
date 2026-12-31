@@ -37,12 +37,11 @@ use foxycat_ui::outputs::{logical_position, logical_size};
 use foxycat_ui::shell::{
     Anchor, ExWlSettings, ExWlShellCustomAction, ExWlShellCustomActionWithId,
     IcedXdgWindowSettings, KeyboardInteractivity, Layer, LayerShellSettings, LayerSize, Margin,
-    NewLayerShellSettings, OutputOption, PixelSize, ShellEvent, ShellReceiver, ShellType,
-    StartMode, channel, daemon,
+    NewLayerShellSettings, OutputOption, PixelSize, RedrawScope, ShellEvent, ShellReceiver,
+    ShellType, StartMode, channel, daemon,
 };
 use foxycat_ui::theme::{Color as TokenColor, Theme as FoxyTheme};
 use foxycat_ui::{components, icons, style, surfaces};
-use iced_exwlshell::redraw::Scope as RedrawScope;
 use tracing::{debug, info, warn};
 
 use crate::audio::{AudioCommand, AudioSnapshot, spawn_audio_service};
