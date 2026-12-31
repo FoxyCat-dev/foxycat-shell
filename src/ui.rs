@@ -42,6 +42,7 @@ use foxycat_ui::shell::{
 };
 use foxycat_ui::theme::{Color as TokenColor, Theme as FoxyTheme};
 use foxycat_ui::{components, icons, style, surfaces};
+use iced_exwlshell::redraw::Scope as RedrawScope;
 use tracing::{debug, info, warn};
 
 use crate::audio::{AudioCommand, AudioSnapshot, spawn_audio_service};
@@ -1359,6 +1360,16 @@ struct SessionMenuState {
     error: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct RedrawIds {
+    background: Option<window::Id>,
+    panel: Option<window::Id>,
+    panel_count: usize,
+    dock: Option<window::Id>,
+    quick_panel: Option<window::Id>,
+    settings: Option<window::Id>,
+}
+
 struct ShellApp {
     shell_events: ShellReceiver,
     tokens: FoxyTheme,
@@ -1391,6 +1402,7 @@ struct ShellApp {
     panel_height: u32,
     outputs: BTreeMap<u32, OutputSnapshot>,
     windows: HashMap<window::Id, WindowRole>,
+    redraw_ids: Arc<Mutex<RedrawIds>>,
     launcher_window: Option<window::Id>,
     notification_windows: Vec<(u32, window::Id)>,
     session_menu_window: Option<window::Id>,
@@ -3276,7 +3288,38 @@ impl ShellApp {
         (self.settings_window == Some(window)).then(|| self.strings.settings_title.to_owned())
     }
 
+    fn sync_redraw_ids(&self) {
+        let primary = self.primary_output_id();
+        let mut panel_ids = self.windows.iter().filter_map(|(window, role)| {
+            matches!(role, WindowRole::Panel { output_id } if Some(*output_id) == primary)
+                .then_some(*window)
+        });
+        let panel = panel_ids.next();
+        let panel_count = panel_ids.count() + usize::from(panel.is_some());
+        let background = self.windows.iter().find_map(|(window, role)| {
+            matches!(role, WindowRole::Background { output_id } if Some(*output_id) == primary)
+                .then_some(*window)
+        });
+        let dock = self
+            .windows
+            .iter()
+            .find_map(|(window, role)| matches!(role, WindowRole::Dock { .. }).then_some(*window));
+        let mut ids = self
+            .redraw_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *ids = RedrawIds {
+            background,
+            panel,
+            panel_count,
+            dock,
+            quick_panel: self.quick_panel_window,
+            settings: self.settings_window,
+        };
+    }
+
     fn view(&self, window: window::Id) -> Element<'_, Message> {
+        self.sync_redraw_ids();
         if self.settings_window == Some(window) {
             return self.settings_view();
         }
@@ -5069,6 +5112,49 @@ impl ShellApp {
     }
 }
 
+fn redraw_scope_for(message: &Message, ids: &RedrawIds) -> RedrawScope {
+    let window_or_all = |window: Option<window::Id>| match window {
+        Some(window) => RedrawScope::Window(window),
+        None => RedrawScope::All,
+    };
+    match message {
+        Message::DockTick(_)
+        | Message::DockPointerEntered
+        | Message::DockPointerLeft
+        | Message::DockEntryActivated(_) => match ids.dock {
+            Some(window) => RedrawScope::Window(window),
+            None => RedrawScope::None,
+        },
+        Message::DockMargin { window, .. } => RedrawScope::Window(*window),
+        Message::DesktopIcons(_) | Message::DesktopIconClicked(_) => window_or_all(ids.background),
+        Message::Clock(_) => {
+            if ids.panel_count == 1 {
+                window_or_all(ids.panel)
+            } else {
+                RedrawScope::All
+            }
+        }
+        Message::Network(_) | Message::Audio(_) | Message::Bluetooth(_) => {
+            if ids.quick_panel.is_some() {
+                RedrawScope::All
+            } else {
+                window_or_all(ids.panel)
+            }
+        }
+        Message::SettingsBackgroundChanged(_)
+        | Message::SettingsPanelPosition(_)
+        | Message::SettingsKeyboardLayoutChanged(_)
+        | Message::SettingsKeyboardVariantChanged(_)
+        | Message::SettingsKeyboardOptionsChanged(_)
+        | Message::SettingsKeybindingChanged { .. }
+        | Message::SettingsCancel
+        | Message::SettingsSectionSelected(_) => window_or_all(ids.settings),
+        Message::SettingsSave => RedrawScope::All,
+        Message::KeyPressed { window, .. } => RedrawScope::Window(*window),
+        _ => RedrawScope::All,
+    }
+}
+
 pub fn run_shell(locale: Locale) -> Result<(), String> {
     let config = load_shell_config();
     let strings = ShellStrings::for_locale(locale);
@@ -5121,6 +5207,8 @@ pub fn run_shell(locale: Locale) -> Result<(), String> {
     let bluetooth_slot = ChannelSlot::new(bluetooth_rx);
     let audio_slot = ChannelSlot::new(audio_rx);
 
+    let redraw_ids = Arc::new(Mutex::new(RedrawIds::default()));
+    let redraw_ids_for_boot = redraw_ids.clone();
     let boot = move || {
         let mut launcher = LauncherState::new();
         launcher.results = (0..applications.len()).collect();
@@ -5134,6 +5222,7 @@ pub fn run_shell(locale: Locale) -> Result<(), String> {
             applications: applications.clone(),
             dock_entries,
             launcher,
+            redraw_ids: redraw_ids_for_boot.clone(),
             wm_state: ShellState::default(),
             wm_commands: wm_command_tx.clone(),
             wm_slot: wm_slot.clone(),
@@ -5201,6 +5290,13 @@ pub fn run_shell(locale: Locale) -> Result<(), String> {
     };
 
     daemon(boot, "foxycat-shell", ShellApp::update, ShellApp::view)
+        .redraw_scope(move |message| {
+            let ids = redraw_ids
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            redraw_scope_for(message, &ids)
+        })
         .theme(|state: &ShellApp, _| state.iced_theme.clone())
         .style(|state: &ShellApp, _: &Theme| iced::theme::Style {
             background_color: Color::TRANSPARENT,
@@ -5329,6 +5425,7 @@ mod tests {
                 error: None,
             },
             applications,
+            redraw_ids: Arc::new(Mutex::new(RedrawIds::default())),
             wm_state: ShellState::default(),
             wm_commands,
             wm_slot: ChannelSlot::new(wm_rx),

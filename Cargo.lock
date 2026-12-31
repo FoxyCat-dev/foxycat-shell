@@ -1159,6 +1159,7 @@ dependencies = [
  "foxycat-theme",
  "foxycat-ui",
  "futures",
+ "iced_exwlshell",
  "image",
  "libc",
  "png",
