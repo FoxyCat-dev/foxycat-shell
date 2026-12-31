@@ -524,6 +524,91 @@ fn restore_file(path: &Path, bytes: Option<&[u8]>) -> Result<(), String> {
     }
 }
 
+fn render_dock_document(
+    existing: Option<&str>,
+    pinned: &[String],
+    order: &[String],
+) -> Result<String, String> {
+    let mut document = match existing {
+        Some(text) => text
+            .parse::<DocumentMut>()
+            .map_err(|error| format!("existing shell.toml is invalid TOML: {error}"))?,
+        None => "".parse::<DocumentMut>().expect("empty TOML document"),
+    };
+    let root = document.as_table_mut();
+    let dock = table_entry(root, "dock")?;
+    let mut pinned_array = toml_edit::Array::new();
+    for desktop_id in pinned {
+        pinned_array.push(desktop_id.as_str());
+    }
+    dock["pinned"] = value(pinned_array);
+    if order.is_empty() {
+        dock.remove("order");
+    } else {
+        let mut order_array = toml_edit::Array::new();
+        for entry_id in order {
+            order_array.push(entry_id.as_str());
+        }
+        dock["order"] = value(order_array);
+    }
+    Ok(document.to_string())
+}
+
+fn validate_dock_entries(field: &str, entries: &[String]) -> Result<(), String> {
+    for (index, entry) in entries.iter().enumerate() {
+        if entry.trim().is_empty() || entry != entry.trim() || entry.chars().any(char::is_control) {
+            return Err(format!(
+                "{field}[{index}] must be a non-empty entry ID without control characters"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates and saves the user-layer dock membership/order atomically to
+/// `shell.toml` (`[dock] pinned` and `[dock] order`), preserving unrelated
+/// keys/tables/comments and leaving the existing file unchanged on failure.
+pub fn save_dock_config(
+    paths: &SettingsPaths,
+    pinned: &[String],
+    order: &[String],
+) -> Result<(), String> {
+    validate_dock_entries("dock.pinned", pinned)?;
+    validate_dock_entries("dock.order", order)?;
+    let shell_path = paths.shell_user();
+    let original_shell = read_optional(&shell_path)?;
+    let shell_text = match original_shell.as_deref() {
+        Some(bytes) => std::str::from_utf8(bytes)
+            .map(str::to_owned)
+            .map_err(|error| format!("existing shell.toml is not valid UTF-8: {error}"))?,
+        None => String::new(),
+    };
+    let shell_bytes = render_dock_document(
+        original_shell.is_some().then_some(shell_text.as_str()),
+        pinned,
+        order,
+    )?
+    .into_bytes();
+    let shell_parent = shell_path
+        .parent()
+        .ok_or_else(|| "shell config path has no parent".to_owned())?;
+    let (shell_tmp, mut shell_file) = create_temp(shell_parent, "shell-toml")?;
+    let write_result = (|| -> io::Result<()> {
+        shell_file.write_all(&shell_bytes)?;
+        shell_file.sync_all()
+    })();
+    drop(shell_file);
+    if let Err(error) = write_result {
+        let _ = fs::remove_file(&shell_tmp);
+        return Err(format!("failed to write dock configuration: {error}"));
+    }
+    if let Err(error) = fs::rename(&shell_tmp, &shell_path) {
+        let _ = fs::remove_file(&shell_tmp);
+        return Err(format!("failed to publish shell.toml: {error}"));
+    }
+    Ok(())
+}
+
 /// Validates and saves both user config files atomically, preserving unrelated
 /// keys/comments and leaving existing files unchanged on failure.
 pub fn save_settings(paths: &SettingsPaths, edits: &SettingsEdits) -> Result<(), String> {
@@ -955,5 +1040,57 @@ mod tests {
             Path::new("relative/foxycat"),
             "matches foxycat-config user layer resolution"
         );
+    }
+
+    /// REQ: FR-SHELL-032 — dock pin/reorder persistence updates `[dock]`
+    /// atomically, preserves unrelated keys/comments, and leaves the file
+    /// unchanged on invalid input.
+    #[test]
+    fn save_dock_config_preserves_unrelated_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SettingsPaths::for_test_root(dir.path());
+        fs::create_dir_all(&paths.user_dir).unwrap();
+        fs::write(
+            paths.shell_user(),
+            "# keep this comment\n[panel]\nposition = \"bottom\"\n\n[dock]\nenabled = false\ncustom = 1 # stay\n",
+        )
+        .unwrap();
+        save_dock_config(
+            &paths,
+            &["app-b".to_owned(), "app-a".to_owned()],
+            &["foxycat-files".to_owned()],
+        )
+        .unwrap();
+        let saved = fs::read_to_string(paths.shell_user()).unwrap();
+        assert!(saved.contains("# keep this comment"), "{saved}");
+        assert!(saved.contains("position = \"bottom\""), "{saved}");
+        assert!(saved.contains("enabled = false"), "{saved}");
+        assert!(saved.contains("custom = 1 # stay"), "{saved}");
+
+        save_dock_config(
+            &paths,
+            &["app-b".to_owned(), "app-a".to_owned()],
+            &["foxycat-files".to_owned(), "app-b".to_owned()],
+        )
+        .unwrap();
+        let saved = fs::read_to_string(paths.shell_user()).unwrap();
+        assert!(saved.contains("pinned = [\"app-b\", \"app-a\"]"), "{saved}");
+        assert!(
+            saved.contains("order = [\"foxycat-files\", \"app-b\"]"),
+            "{saved}"
+        );
+
+        let before = fs::read_to_string(paths.shell_user()).unwrap();
+        let error = save_dock_config(
+            &paths,
+            &[" app-a ".to_owned()],
+            &["foxycat-files".to_owned()],
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("control") || error.contains("non-empty"),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(paths.shell_user()).unwrap(), before);
     }
 }
