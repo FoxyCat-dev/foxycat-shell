@@ -148,6 +148,16 @@ pub struct ShellStrings {
     pub settings_keyboard_variant_placeholder: &'static str,
     pub settings_keyboard_options_placeholder: &'static str,
     pub settings_keybinding_placeholder: &'static str,
+    pub dock_pin: &'static str,
+    pub dock_unpin: &'static str,
+    pub dock_open: &'static str,
+    pub dock_windows: &'static str,
+    pub dock_no_windows: &'static str,
+    pub dock_untitled_window: &'static str,
+    pub dock_update_failed: &'static str,
+    pub dock_terminal_title: &'static str,
+    pub dock_files_title: &'static str,
+    pub dock_settings_title: &'static str,
 }
 
 const EN: ShellStrings = ShellStrings {
@@ -283,6 +293,16 @@ const EN: ShellStrings = ShellStrings {
     settings_keyboard_variant_placeholder: "e.g. nodeadkeys",
     settings_keyboard_options_placeholder: "e.g. ctrl:nocaps",
     settings_keybinding_placeholder: "Disabled",
+    dock_pin: "Pin to Dock",
+    dock_unpin: "Remove from Dock",
+    dock_open: "Open",
+    dock_windows: "Windows",
+    dock_no_windows: "No open windows",
+    dock_untitled_window: "Untitled window",
+    dock_update_failed: "Could not update Dock",
+    dock_terminal_title: "Terminal",
+    dock_files_title: "Files",
+    dock_settings_title: "Settings",
 };
 
 const JA: ShellStrings = ShellStrings {
@@ -418,6 +438,16 @@ const JA: ShellStrings = ShellStrings {
     settings_keyboard_variant_placeholder: "例: nodeadkeys",
     settings_keyboard_options_placeholder: "例: ctrl:nocaps",
     settings_keybinding_placeholder: "無効",
+    dock_pin: "Dock にピン留め",
+    dock_unpin: "Dock から外す",
+    dock_open: "開く",
+    dock_windows: "ウィンドウ",
+    dock_no_windows: "開いているウィンドウはありません",
+    dock_untitled_window: "無題のウィンドウ",
+    dock_update_failed: "Dock を更新できませんでした",
+    dock_terminal_title: "ターミナル",
+    dock_files_title: "ファイル",
+    dock_settings_title: "設定",
 };
 
 impl ShellStrings {

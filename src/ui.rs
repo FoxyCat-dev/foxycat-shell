@@ -30,8 +30,8 @@ use foxycat_ui::iced::widget::{
     stack, text,
 };
 use foxycat_ui::iced::{
-    self, Alignment, Background, Border, Color, ContentFit, Element, Length, Subscription, Task,
-    Theme, window,
+    self, Alignment, Background, Border, Color, ContentFit, Element, Length, Point, Subscription,
+    Task, Theme, window,
 };
 use foxycat_ui::outputs::{logical_position, logical_size};
 use foxycat_ui::shell::{
@@ -81,6 +81,9 @@ const NOTIFICATION_WIDTH: u32 = 380;
 const SESSION_MENU_WIDTH: u32 = 300;
 const SESSION_MENU_HEIGHT: u32 = 260;
 pub const SETTINGS_APP_ID: &str = "foxycat-settings";
+const DOCK_TERMINAL_ID: &str = "foxycat-terminal";
+const DOCK_FILES_ID: &str = "foxycat-files";
+const DOCK_MENU_WIDTH: f32 = 340.0;
 const SETTINGS_WIDTH: u32 = 880;
 const SETTINGS_HEIGHT: u32 = 540;
 const SETTINGS_SIDEBAR_WIDTH: f32 = 210.0;
@@ -88,11 +91,11 @@ const SETTINGS_LABEL_WIDTH: f32 = 190.0;
 const DOCK_HEIGHT: f32 = 80.0;
 const DOCK_REVEAL_STRIP: f32 = 4.0;
 const DOCK_ICON_SIZE: f32 = 40.0;
-const DOCK_ITEM_WIDTH: f32 = 52.0;
 const DOCK_PADDING: f32 = 14.0;
 const DOCK_SLIDE_FRAMES: usize = 10;
 const DOCK_SLIDE_INTERVAL: Duration = Duration::from_millis(16);
 const DOCK_HIDE_DELAY: Duration = Duration::from_millis(300);
+const DOCK_DRAG_THRESHOLD: f32 = 10.0;
 const QUICK_PANEL_WIDTH: u32 = 420;
 const QUICK_PANEL_HEIGHT_WIFI: u32 = 560;
 const QUICK_PANEL_HEIGHT_BLUETOOTH: u32 = 560;
@@ -251,12 +254,41 @@ struct DockTick {
     kind: DockTickKind,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DockDrag {
+    source: usize,
+    start_x: f32,
+    dragging: bool,
+    target: usize,
+}
+
 #[derive(Debug, Default)]
 struct DockState {
     hovered: bool,
     progress: f32,
     slide_generation: u64,
     hide_generation: u64,
+    hovered_entry: Option<usize>,
+    pointer: Option<(f32, f32)>,
+    drag: Option<DockDrag>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DockMenuTarget {
+    Terminal,
+    Files,
+    Settings,
+    Application(usize),
+    Running {
+        key: String,
+        app_index: Option<usize>,
+    },
+}
+
+#[derive(Debug, Default)]
+struct DockMenuState {
+    target: Option<DockMenuTarget>,
+    anchor_x: f32,
 }
 
 struct WifiJoinState {
@@ -284,6 +316,9 @@ enum WindowRole {
         output_id: u32,
     },
     Dock {
+        output_id: u32,
+    },
+    DockMenu {
         output_id: u32,
     },
     Launcher {
@@ -393,9 +428,21 @@ enum Message {
     SettingsSectionSelected(SettingsSection),
     DesktopIcons(Vec<DesktopIcon>),
     DesktopIconClicked(usize),
+    LauncherPinToggled(usize),
     DockEntryActivated(usize),
+    DockEntryPressed(usize),
+    DockEntryHovered(usize),
+    DockEntryUnhovered(usize),
+    DockEntryContextMenu(usize),
     DockPointerEntered,
     DockPointerLeft,
+    DockPointerMoved(Point),
+    DockPointerReleased,
+    CloseDockMenu,
+    DockMenuOpen,
+    DockMenuTogglePin,
+    DockWindowFocus(u64),
+    DockWindowClose(u64),
     DockTick(DockTick),
     DockMargin {
         window: window::Id,
@@ -620,6 +667,17 @@ fn audio_stream(slot: &ChannelSlot<AudioSnapshot>) -> BoxStream<'static, Message
     .boxed()
 }
 
+fn dock_entry_id<'a>(kind: &DockEntryKind, applications: &'a [Application]) -> Option<&'a str> {
+    match kind {
+        DockEntryKind::Terminal => Some(DOCK_TERMINAL_ID),
+        DockEntryKind::Files => Some(DOCK_FILES_ID),
+        DockEntryKind::Settings => Some(SETTINGS_APP_ID),
+        DockEntryKind::Application(index) => {
+            applications.get(*index).map(|app| app.desktop_id.as_str())
+        }
+    }
+}
+
 fn resolve_dock_entries(config: &ShellConfig, applications: &[Application]) -> Vec<DockEntryKind> {
     let mut entries = vec![
         DockEntryKind::Terminal,
@@ -639,7 +697,34 @@ fn resolve_dock_entries(config: &ShellConfig, applications: &[Application]) -> V
             None => warn!(%desktop_id, "pinned dock application was not found; skipping"),
         }
     }
-    entries
+    if config.dock.order.is_empty() {
+        return entries;
+    }
+    let canonical_keys: Vec<String> = entries
+        .iter()
+        .filter_map(|kind| dock_entry_id(kind, applications).map(str::to_owned))
+        .collect();
+    let mut order_positions: HashMap<&str, usize> = HashMap::new();
+    for (position, id) in config.dock.order.iter().enumerate() {
+        order_positions.entry(id.as_str()).or_insert(position);
+    }
+    for id in &config.dock.order {
+        if !canonical_keys.iter().any(|key| key == id) {
+            warn!(entry = %id, "dock order entry was not found; skipping");
+        }
+    }
+    let mut indexed: Vec<(usize, usize, DockEntryKind)> = entries
+        .into_iter()
+        .enumerate()
+        .map(|(canonical_index, kind)| {
+            let position = dock_entry_id(&kind, applications)
+                .and_then(|key| order_positions.get(key).copied())
+                .unwrap_or(usize::MAX);
+            (position, canonical_index, kind)
+        })
+        .collect();
+    indexed.sort_by_key(|(position, canonical_index, _)| (*position, *canonical_index));
+    indexed.into_iter().map(|(_, _, kind)| kind).collect()
 }
 
 fn cancel_agent_reply(kind: &AgentPromptKind) -> AgentReply {
@@ -950,6 +1035,54 @@ fn panel_button_style(tokens: &FoxyTheme, active: bool, status: button::Status) 
     button::Style {
         background,
         text_color: style::to_iced_color(text_color),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: tokens.radii.medium.into(),
+        },
+        ..Default::default()
+    }
+}
+
+fn dock_entry_style(
+    tokens: &FoxyTheme,
+    focused: bool,
+    hovered: bool,
+    drag_target: bool,
+    dragging: bool,
+) -> iced::widget::container::Style {
+    let colors = &tokens.colors;
+    let base = colors.surface;
+    let background = if drag_target {
+        Some(Background::Color(style::to_iced_color(style::mix(
+            base,
+            colors.primary,
+            0.42,
+        ))))
+    } else if focused {
+        Some(Background::Color(style::to_iced_color(style::mix(
+            base,
+            colors.secondary,
+            if hovered { 0.36 } else { 0.28 },
+        ))))
+    } else if dragging {
+        Some(Background::Color(style::to_iced_color(style::mix(
+            base,
+            colors.text,
+            0.16,
+        ))))
+    } else if hovered {
+        Some(Background::Color(style::to_iced_color(style::mix(
+            base,
+            colors.text,
+            0.09,
+        ))))
+    } else {
+        None
+    };
+    iced::widget::container::Style {
+        text_color: Some(style::to_iced_color(colors.text)),
+        background,
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
@@ -1473,6 +1606,8 @@ struct ShellApp {
     dock: DockState,
     dock_margin: Option<Margin>,
     dock_size: Option<u32>,
+    dock_menu: DockMenuState,
+    dock_menu_window: Option<window::Id>,
     dock_tick_tx: UnboundedSender<DockTick>,
     dock_tick_slot: ChannelSlot<DockTick>,
     desktop_icons: Vec<DesktopIcon>,
@@ -1568,6 +1703,12 @@ impl ShellApp {
                         WindowRole::Dock { .. } => {
                             self.dock_margin = None;
                             self.dock_size = None;
+                        }
+                        WindowRole::DockMenu { .. } if self.dock_menu_window == Some(window) => {
+                            self.dock_menu_window = None;
+                            self.dock_menu.target = None;
+                            self.dock_menu.anchor_x = 0.0;
+                            self.dock.hovered_entry = None;
                         }
                         _ => {}
                     }
@@ -1716,6 +1857,12 @@ impl ShellApp {
                         }
                         ShellKey::Activate => self.activate_session_menu_selection(),
                     };
+                }
+                if self.dock_menu_window == Some(window) && self.dock_menu.target.is_some() {
+                    if key == ShellKey::Escape {
+                        return self.close_dock_menu();
+                    }
+                    return Task::none();
                 }
                 if self.quick_panel_window == Some(window) && self.quick_panel.is_some() {
                     if key == ShellKey::Escape {
@@ -1928,9 +2075,53 @@ impl ShellApp {
             }
             Message::DesktopIcons(icons) => self.update_desktop_icons(icons),
             Message::DesktopIconClicked(index) => self.click_desktop_icon(index),
+            Message::LauncherPinToggled(index) => self.toggle_launcher_pin(index),
             Message::DockEntryActivated(index) => self.activate_dock_entry(index),
+            Message::DockEntryPressed(index) => {
+                self.dock_entry_pressed(index);
+                Task::none()
+            }
+            Message::DockEntryHovered(index) => {
+                self.dock.hovered_entry = Some(index);
+                Task::none()
+            }
+            Message::DockEntryUnhovered(index) => {
+                if self.dock.hovered_entry == Some(index) {
+                    self.dock.hovered_entry = None;
+                }
+                Task::none()
+            }
+            Message::DockEntryContextMenu(index) => self.open_dock_menu(index),
             Message::DockPointerEntered => self.dock_pointer_entered(),
             Message::DockPointerLeft => self.dock_pointer_left(),
+            Message::DockPointerMoved(point) => {
+                self.dock_pointer_moved(point);
+                Task::none()
+            }
+            Message::DockPointerReleased => self.dock_pointer_released(),
+            Message::CloseDockMenu => self.close_dock_menu(),
+            Message::DockMenuOpen => self.dock_menu_open(),
+            Message::DockMenuTogglePin => self.dock_menu_toggle_pin(),
+            Message::DockWindowFocus(toplevel) => {
+                if self
+                    .wm_commands
+                    .unbounded_send(WmIpcCommand::FocusToplevel(toplevel))
+                    .is_err()
+                {
+                    warn!(toplevel, "compositor IPC command channel is closed");
+                }
+                self.close_dock_menu()
+            }
+            Message::DockWindowClose(toplevel) => {
+                if self
+                    .wm_commands
+                    .unbounded_send(WmIpcCommand::CloseToplevel(toplevel))
+                    .is_err()
+                {
+                    warn!(toplevel, "compositor IPC command channel is closed");
+                }
+                self.close_dock_menu()
+            }
             Message::DockTick(tick) => self.handle_dock_tick(tick),
             Message::Network(snapshot) => {
                 self.network_snapshot = snapshot;
@@ -2116,10 +2307,12 @@ impl ShellApp {
         if self.quick_panel == Some(kind) {
             return self.close_quick_panel();
         }
-        let mut tasks = Vec::new();
-        tasks.push(self.close_quick_panel());
-        tasks.push(self.close_launcher());
-        tasks.push(self.close_session_menu());
+        let mut tasks = vec![
+            self.close_quick_panel(),
+            self.close_launcher(),
+            self.close_session_menu(),
+            self.close_dock_menu(),
+        ];
         self.quick_panel = Some(kind);
         self.clear_quick_panel_state();
         match kind {
@@ -2580,10 +2773,421 @@ impl ShellApp {
         }
     }
 
+    fn toggle_launcher_pin(&mut self, app_index: usize) -> Task<Message> {
+        let Some(app) = self.applications.get(app_index).cloned() else {
+            return Task::none();
+        };
+        if Self::app_is_builtin(&app) {
+            return Task::none();
+        }
+        let should_pin = !self.is_app_pinned(app_index);
+        match self.set_app_pinned(app_index, should_pin) {
+            Ok(()) => {
+                self.launcher.error = None;
+                self.reconcile_windows()
+            }
+            Err(error) => {
+                warn!(desktop_id = %app.desktop_id, %error, "failed to update dock pinning");
+                self.launcher.error = Some(format!("{}: {error}", self.strings.dock_update_failed));
+                Task::none()
+            }
+        }
+    }
+
+    fn app_is_builtin(app: &Application) -> bool {
+        Self::app_matches_id(app, DOCK_TERMINAL_ID)
+            || Self::app_matches_id(app, DOCK_FILES_ID)
+            || Self::app_matches_id(app, SETTINGS_APP_ID)
+    }
+
+    fn is_app_pinned(&self, app_index: usize) -> bool {
+        self.applications.get(app_index).is_some_and(|app| {
+            self.config
+                .dock
+                .pinned
+                .iter()
+                .any(|desktop_id| desktop_id == &app.desktop_id)
+        })
+    }
+
+    fn dock_static_order_keys(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .dock_entries
+            .iter()
+            .filter_map(|kind| dock_entry_id(kind, &self.applications).map(str::to_owned))
+            .collect();
+        for desktop_id in &self.config.dock.pinned {
+            if !keys.iter().any(|key| key == desktop_id) {
+                keys.push(desktop_id.clone());
+            }
+        }
+        keys
+    }
+
+    fn set_app_pinned(&mut self, app_index: usize, should_pin: bool) -> Result<(), String> {
+        let Some(app) = self.applications.get(app_index) else {
+            return Err("application is no longer available".to_owned());
+        };
+        if Self::app_is_builtin(app) {
+            return Ok(());
+        }
+        let desktop_id = app.desktop_id.clone();
+        let mut pinned = self.config.dock.pinned.clone();
+        let mut order = self.dock_static_order_keys();
+        if should_pin {
+            if !pinned.iter().any(|id| id == &desktop_id) {
+                pinned.push(desktop_id.clone());
+            }
+            if !order.iter().any(|id| id == &desktop_id) {
+                order.push(desktop_id.clone());
+            }
+        } else {
+            pinned.retain(|id| id != &desktop_id);
+            order.retain(|id| id != &desktop_id);
+        }
+        crate::settings::save_dock_config(&self.settings_paths, &pinned, &order)?;
+        self.config.dock.pinned = pinned;
+        self.config.dock.order = order;
+        self.dock_entries = resolve_dock_entries(&self.config, &self.applications);
+        Ok(())
+    }
+
+    fn dock_item_extent(&self) -> f32 {
+        DOCK_ICON_SIZE + 2.0 * (self.tokens.spacing.small + self.tokens.spacing.xs)
+    }
+
+    fn primary_output_width(&self) -> u32 {
+        self.primary_output_id()
+            .and_then(|id| self.outputs.get(&id))
+            .map(OutputSnapshot::width)
+            .unwrap_or(1280)
+    }
+
+    fn dock_slot_center_x(&self, output_width: u32, index: usize) -> Option<f32> {
+        let count = self.dock_display_entries().len();
+        if index >= count {
+            return None;
+        }
+        let dock_width = self.dock_width(output_width) as f32;
+        let item = self.dock_item_extent();
+        let spacing = self.tokens.spacing.medium;
+        let row_width = item * count as f32 + spacing * count.saturating_sub(1) as f32;
+        let available = (dock_width - DOCK_PADDING * 2.0).max(0.0);
+        let start = DOCK_PADDING + ((available - row_width) / 2.0).max(0.0);
+        Some(start + index as f32 * (item + spacing) + item / 2.0)
+    }
+
+    fn dock_slot_at_x(&self, output_width: u32, x: f32) -> usize {
+        let count = self.dock_display_entries().len();
+        if count == 0 {
+            return 0;
+        }
+        let dock_width = self.dock_width(output_width) as f32;
+        let item = self.dock_item_extent();
+        let spacing = self.tokens.spacing.medium;
+        let row_width = item * count as f32 + spacing * count.saturating_sub(1) as f32;
+        let available = (dock_width - DOCK_PADDING * 2.0).max(0.0);
+        let start = DOCK_PADDING + ((available - row_width) / 2.0).max(0.0);
+        let stride = item + spacing;
+        let raw = ((x - (start + item / 2.0)) / stride).round();
+        raw.clamp(0.0, (count - 1) as f32) as usize
+    }
+
+    fn dock_entry_pressed(&mut self, index: usize) {
+        if self.lock.phase != LockPhase::Unlocked || !self.config.dock.enabled {
+            return;
+        }
+        let entries = self.dock_display_entries();
+        if index >= entries.len() {
+            return;
+        }
+        let output_width = self.primary_output_width();
+        let start_x = self
+            .dock
+            .pointer
+            .map(|(x, _)| x)
+            .or_else(|| self.dock_slot_center_x(output_width, index))
+            .unwrap_or(0.0);
+        self.dock.drag = Some(DockDrag {
+            source: index,
+            start_x,
+            dragging: false,
+            target: index,
+        });
+    }
+
+    fn dock_pointer_moved(&mut self, point: Point) {
+        self.dock.pointer = Some((point.x, point.y));
+        let Some(mut drag) = self.dock.drag else {
+            return;
+        };
+        let static_count = self.dock_entries.len();
+        if drag.source >= static_count || static_count == 0 {
+            return;
+        }
+        if !drag.dragging && (point.x - drag.start_x).abs() >= DOCK_DRAG_THRESHOLD {
+            drag.dragging = true;
+        }
+        if drag.dragging {
+            let output_width = self.primary_output_width();
+            drag.target = self
+                .dock_slot_at_x(output_width, point.x)
+                .min(static_count - 1);
+        }
+        self.dock.drag = Some(drag);
+    }
+
+    fn dock_pointer_released(&mut self) -> Task<Message> {
+        let Some(drag) = self.dock.drag.take() else {
+            return Task::none();
+        };
+        if drag.dragging {
+            let static_count = self.dock_entries.len();
+            if drag.source < static_count
+                && drag.target < static_count
+                && drag.source != drag.target
+            {
+                return self.reorder_dock_entries(drag.source, drag.target);
+            }
+            return Task::none();
+        }
+        let output_width = self.primary_output_width();
+        let release_index = self
+            .dock
+            .pointer
+            .map(|(x, _)| self.dock_slot_at_x(output_width, x))
+            .unwrap_or(drag.source);
+        if release_index == drag.source {
+            Task::done(Message::DockEntryActivated(drag.source))
+        } else {
+            Task::none()
+        }
+    }
+
+    fn reorder_dock_entries(&mut self, source: usize, target: usize) -> Task<Message> {
+        let static_count = self.dock_entries.len();
+        if source >= static_count || target >= static_count || source == target {
+            return Task::none();
+        }
+        let mut order = self.dock_static_order_keys();
+        if source >= order.len() || target >= order.len() {
+            return Task::none();
+        }
+        let entry = order.remove(source);
+        order.insert(target.min(order.len()), entry);
+        match crate::settings::save_dock_config(
+            &self.settings_paths,
+            &self.config.dock.pinned.clone(),
+            &order,
+        ) {
+            Ok(()) => {
+                self.config.dock.order = order;
+                self.dock_entries = resolve_dock_entries(&self.config, &self.applications);
+                self.launcher.error = None;
+                self.reconcile_windows()
+            }
+            Err(error) => {
+                warn!(%error, "failed to save dock order");
+                self.notify_error(self.strings.dock_update_failed, error);
+                Task::none()
+            }
+        }
+    }
+
+    fn dock_menu_target_for_display(display: &DockDisplayKind) -> DockMenuTarget {
+        match display {
+            DockDisplayKind::Terminal => DockMenuTarget::Terminal,
+            DockDisplayKind::Files => DockMenuTarget::Files,
+            DockDisplayKind::Settings => DockMenuTarget::Settings,
+            DockDisplayKind::Application(index) => DockMenuTarget::Application(*index),
+            DockDisplayKind::Running { key, app_index, .. } => DockMenuTarget::Running {
+                key: key.clone(),
+                app_index: *app_index,
+            },
+        }
+    }
+
+    fn dock_menu_target_for_entry(&self, index: usize) -> Option<DockMenuTarget> {
+        self.dock_display_entries()
+            .get(index)
+            .map(|entry| Self::dock_menu_target_for_display(&entry.kind))
+    }
+
+    fn dock_menu_entry_index(&self, target: &DockMenuTarget) -> Option<usize> {
+        self.dock_display_entries()
+            .iter()
+            .position(|entry| match (&entry.kind, target) {
+                (DockDisplayKind::Terminal, DockMenuTarget::Terminal)
+                | (DockDisplayKind::Files, DockMenuTarget::Files)
+                | (DockDisplayKind::Settings, DockMenuTarget::Settings) => true,
+                (DockDisplayKind::Application(left), DockMenuTarget::Application(right)) => {
+                    left == right
+                }
+                (
+                    DockDisplayKind::Running { key: left, .. },
+                    DockMenuTarget::Running { key: right, .. },
+                ) => left == right,
+                _ => false,
+            })
+    }
+
+    fn open_dock_menu(&mut self, index: usize) -> Task<Message> {
+        if self.lock.phase != LockPhase::Unlocked || !self.config.dock.enabled {
+            return Task::none();
+        }
+        let Some(target) = self.dock_menu_target_for_entry(index) else {
+            return Task::none();
+        };
+        let output_width = self.primary_output_width();
+        let anchor_x = self
+            .dock_slot_center_x(output_width, index)
+            .unwrap_or(output_width as f32 / 2.0);
+        let mut tasks = vec![
+            self.close_launcher(),
+            self.close_quick_panel(),
+            self.close_session_menu(),
+        ];
+        self.dock_menu = DockMenuState {
+            target: Some(target),
+            anchor_x,
+        };
+        self.dock.hovered = false;
+        self.dock.hovered_entry = None;
+        self.dock.pointer = None;
+        self.dock.drag = None;
+        tasks.push(self.reconcile_windows());
+        Task::batch(tasks)
+    }
+
+    fn close_dock_menu(&mut self) -> Task<Message> {
+        let was_open = self.dock_menu.target.take().is_some();
+        self.dock_menu.anchor_x = 0.0;
+        self.dock.hovered_entry = None;
+        let task = if let Some(window) = self.dock_menu_window.take() {
+            self.windows.remove(&window);
+            iced::window::close(window)
+        } else {
+            Task::none()
+        };
+        if was_open && !self.dock.hovered {
+            self.schedule_dock_hide_timer();
+        }
+        task
+    }
+
+    fn schedule_dock_hide_timer(&mut self) {
+        self.dock.hide_generation = self.dock.hide_generation.wrapping_add(1).max(1);
+        let generation = self.dock.hide_generation;
+        let sender = self.dock_tick_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("foxycat-shell-dock-hide".to_owned())
+            .spawn(move || {
+                std::thread::sleep(DOCK_HIDE_DELAY);
+                let _ = sender.unbounded_send(DockTick {
+                    generation,
+                    kind: DockTickKind::Hide,
+                });
+            });
+    }
+
+    fn dock_menu_open(&mut self) -> Task<Message> {
+        let Some(target) = self.dock_menu.target.clone() else {
+            return Task::none();
+        };
+        let Some(index) = self.dock_menu_entry_index(&target) else {
+            return self.close_dock_menu();
+        };
+        let close = self.close_dock_menu();
+        let activate = self.activate_dock_entry(index);
+        Task::batch([close, activate])
+    }
+
+    fn dock_menu_toggle_pin(&mut self) -> Task<Message> {
+        let Some(target) = self.dock_menu.target.clone() else {
+            return Task::none();
+        };
+        let app_index = match target {
+            DockMenuTarget::Application(index)
+            | DockMenuTarget::Running {
+                app_index: Some(index),
+                ..
+            } => index,
+            _ => return Task::none(),
+        };
+        let should_pin = !self.is_app_pinned(app_index);
+        match self.set_app_pinned(app_index, should_pin) {
+            Ok(()) => {
+                let close = self.close_dock_menu();
+                let reconcile = self.reconcile_windows();
+                Task::batch([close, reconcile])
+            }
+            Err(error) => {
+                warn!(%error, "failed to update dock pinning from dock menu");
+                self.notify_error(self.strings.dock_update_failed, error);
+                Task::none()
+            }
+        }
+    }
+
+    fn dock_menu_target_static(target: &DockMenuTarget) -> bool {
+        matches!(
+            target,
+            DockMenuTarget::Terminal
+                | DockMenuTarget::Files
+                | DockMenuTarget::Settings
+                | DockMenuTarget::Application(_)
+        )
+    }
+
+    fn dock_menu_windows(
+        &self,
+        target: &DockMenuTarget,
+    ) -> Vec<(u64, String, Option<String>, bool)> {
+        let focused = self.wm_state.focused_toplevel;
+        let mut windows: Vec<(u64, String, Option<String>, bool)> = self
+            .wm_state
+            .toplevels
+            .values()
+            .filter(|toplevel| {
+                let app_id = toplevel.app_id.trim();
+                match target {
+                    DockMenuTarget::Terminal => app_id.eq_ignore_ascii_case(DOCK_TERMINAL_ID),
+                    DockMenuTarget::Files => app_id.eq_ignore_ascii_case(DOCK_FILES_ID),
+                    DockMenuTarget::Settings => app_id.eq_ignore_ascii_case(SETTINGS_APP_ID),
+                    DockMenuTarget::Application(index) => self
+                        .applications
+                        .get(*index)
+                        .is_some_and(|app| Self::app_matches_id(app, app_id)),
+                    DockMenuTarget::Running { key, app_index } => {
+                        app_id.eq_ignore_ascii_case(key)
+                            || (*app_index)
+                                .and_then(|index| self.applications.get(index))
+                                .is_some_and(|app| Self::app_matches_id(app, app_id))
+                    }
+                }
+            })
+            .map(|toplevel| {
+                let title = if toplevel.title.trim().is_empty() {
+                    self.strings.dock_untitled_window.to_owned()
+                } else {
+                    truncate_title(toplevel.title.trim(), MAX_TITLE_CHARS)
+                };
+                let workspace = toplevel
+                    .workspace_id
+                    .and_then(|id| self.wm_state.workspaces.get(&id))
+                    .map(|workspace| workspace.name.clone());
+                (toplevel.id, title, workspace, focused == Some(toplevel.id))
+            })
+            .collect();
+        windows.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
+        windows
+    }
+
     fn dock_width(&self, output_width: u32) -> u32 {
         let count = self.dock_display_entries().len().max(1) as f32;
         let spacing = self.tokens.spacing.medium * (count - 1.0);
-        let needed = DOCK_PADDING * 2.0 + DOCK_ITEM_WIDTH * count + spacing;
+        let item = self.dock_item_extent();
+        let needed = DOCK_PADDING * 2.0 + item * count + spacing;
         let maximum = output_width.saturating_sub(24).max(120) as f32;
         needed.ceil().clamp(160.0, maximum) as u32
     }
@@ -2676,18 +3280,10 @@ impl ShellApp {
 
     fn dock_pointer_left(&mut self) -> Task<Message> {
         self.dock.hovered = false;
-        self.dock.hide_generation = self.dock.hide_generation.wrapping_add(1).max(1);
-        let generation = self.dock.hide_generation;
-        let sender = self.dock_tick_tx.clone();
-        let _ = std::thread::Builder::new()
-            .name("foxycat-shell-dock-hide".to_owned())
-            .spawn(move || {
-                std::thread::sleep(DOCK_HIDE_DELAY);
-                let _ = sender.unbounded_send(DockTick {
-                    generation,
-                    kind: DockTickKind::Hide,
-                });
-            });
+        self.dock.hovered_entry = None;
+        self.dock.pointer = None;
+        self.dock.drag = None;
+        self.schedule_dock_hide_timer();
         Task::none()
     }
 
@@ -2697,6 +3293,8 @@ impl ShellApp {
             DockTickKind::Hide => {
                 if tick.generation == self.dock.hide_generation
                     && !self.dock.hovered
+                    && self.dock_menu.target.is_none()
+                    && self.dock.drag.is_none()
                     && self.lock.phase == LockPhase::Unlocked
                     && self.dock.progress > 0.0
                 {
@@ -2723,6 +3321,9 @@ impl ShellApp {
 
     fn reset_dock_hidden(&mut self) {
         self.dock.hovered = false;
+        self.dock.hovered_entry = None;
+        self.dock.pointer = None;
+        self.dock.drag = None;
         self.dock.progress = 0.0;
         self.dock.slide_generation = self.dock.slide_generation.wrapping_add(1).max(1);
         self.dock.hide_generation = self.dock.hide_generation.wrapping_add(1).max(1);
@@ -2738,7 +3339,11 @@ impl ShellApp {
         if self.lock.phase != LockPhase::Unlocked {
             return Task::none();
         }
-        let close_overlays = Task::batch([self.close_quick_panel(), self.close_session_menu()]);
+        let close_overlays = Task::batch([
+            self.close_quick_panel(),
+            self.close_session_menu(),
+            self.close_dock_menu(),
+        ]);
         if self.settings_window.is_some() {
             return close_overlays;
         }
@@ -2841,8 +3446,9 @@ impl ShellApp {
         self.panel_height = panel_height(&self.tokens);
         self.dock_entries = resolve_dock_entries(&self.config, &self.applications);
         self.reset_dock_hidden();
+        let close_menu = self.close_dock_menu();
 
-        let mut tasks = Vec::new();
+        let mut tasks = vec![close_menu];
         let stale_layers: Vec<window::Id> = self
             .windows
             .iter()
@@ -2882,6 +3488,7 @@ impl ShellApp {
             self.close_session_menu(),
             self.close_settings_window(),
             self.close_quick_panel(),
+            self.close_dock_menu(),
         ];
         self.reset_dock_hidden();
         for (_, window) in self.notification_windows.drain(..) {
@@ -3022,7 +3629,8 @@ impl ShellApp {
             self.session_menu.notice = None;
             self.session_menu.error = None;
             let close_panel = self.close_quick_panel();
-            Task::batch([close_panel, self.reconcile_windows()])
+            let close_menu = self.close_dock_menu();
+            Task::batch([close_panel, close_menu, self.reconcile_windows()])
         }
     }
 
@@ -3185,7 +3793,8 @@ impl ShellApp {
             self.launcher.query.clear();
             self.refresh_launcher_results();
             let close_panel = self.close_quick_panel();
-            Task::batch([close_panel, self.reconcile_windows()])
+            let close_menu = self.close_dock_menu();
+            Task::batch([close_panel, close_menu, self.reconcile_windows()])
         }
     }
 
@@ -3262,6 +3871,17 @@ impl ShellApp {
                         && desired_primary == Some(output_id)
                         && self.outputs.contains_key(&output_id)
                 }
+                WindowRole::DockMenu { output_id } => {
+                    unlocked
+                        && self.config.dock.enabled
+                        && desired_primary == Some(output_id)
+                        && self.outputs.contains_key(&output_id)
+                        && self
+                            .dock_menu
+                            .target
+                            .as_ref()
+                            .is_some_and(|target| self.dock_menu_entry_index(target).is_some())
+                }
                 WindowRole::Launcher { output_id } => {
                     unlocked && self.launcher.open && desired_primary == Some(output_id)
                 }
@@ -3309,6 +3929,14 @@ impl ShellApp {
                     }
                     WindowRole::Dock { .. } => {
                         self.dock_margin = None;
+                    }
+                    WindowRole::DockMenu { .. } => {
+                        self.dock_menu_window = None;
+                        self.dock_menu.target = None;
+                        self.dock_menu.anchor_x = 0.0;
+                        if !self.dock.hovered {
+                            self.schedule_dock_hide_timer();
+                        }
                     }
                     _ => {}
                 }
@@ -3483,6 +4111,41 @@ impl ShellApp {
             }
         }
         if unlocked
+            && self.config.dock.enabled
+            && let Some(target) = self.dock_menu.target.clone()
+            && let Some(primary) = desired_primary
+            && let Some(index) = self.dock_menu_entry_index(&target)
+        {
+            let output_width = self
+                .outputs
+                .get(&primary)
+                .map(OutputSnapshot::width)
+                .unwrap_or(1280);
+            if let Some(anchor) = self.dock_slot_center_x(output_width, index) {
+                self.dock_menu.anchor_x = anchor;
+            }
+            let existing_menu = self.windows.iter().find_map(|(window, role)| {
+                matches!(
+                    role,
+                    WindowRole::DockMenu { output_id } if *output_id == primary
+                )
+                .then_some(*window)
+            });
+            if let Some(window) = existing_menu {
+                self.dock_menu_window = Some(window);
+            } else if self.dock_menu_window.is_none() {
+                let id = window::Id::unique();
+                let settings = surfaces::overlay_layer(
+                    KeyboardInteractivity::Exclusive,
+                    OutputOption::GlobalName(primary),
+                );
+                self.dock_menu_window = Some(id);
+                self.windows
+                    .insert(id, WindowRole::DockMenu { output_id: primary });
+                tasks.push(Task::done(Message::NewLayerShell { settings, id }));
+            }
+        }
+        if unlocked
             && let Some(kind) = self.quick_panel
             && let Some(primary) = desired_primary
         {
@@ -3575,6 +4238,7 @@ impl ShellApp {
             Some(WindowRole::Background { output_id }) => self.background_view(Some(*output_id)),
             Some(WindowRole::Panel { .. }) => self.panel_view(),
             Some(WindowRole::Dock { .. }) => self.dock_view(),
+            Some(WindowRole::DockMenu { .. }) => self.dock_menu_view(),
             Some(WindowRole::Launcher { .. }) => self.launcher_view(),
             Some(WindowRole::Notifications {
                 notification_id, ..
@@ -4465,18 +5129,32 @@ impl ShellApp {
                     }
                 }
             };
-            let button_tokens = tokens.clone();
+            let style_tokens = tokens.clone();
             let focused = entry.focused;
-            children.push(
-                button(
-                    container(icon)
-                        .width(Length::Fixed(DOCK_ICON_SIZE))
-                        .height(Length::Fixed(DOCK_ICON_SIZE)),
-                )
-                .on_press(Message::DockEntryActivated(index))
+            let hovered = self.dock.hovered_entry == Some(index);
+            let dragging = self
+                .dock
+                .drag
+                .is_some_and(|drag| drag.dragging && drag.source == index);
+            let drag_target = self
+                .dock
+                .drag
+                .is_some_and(|drag| drag.dragging && drag.target == index && drag.source != index);
+            let entry_box = container(icon)
+                .width(Length::Fixed(DOCK_ICON_SIZE))
+                .height(Length::Fixed(DOCK_ICON_SIZE));
+            let styled_entry = container(entry_box)
                 .padding([spacing.small + spacing.xs, spacing.small + spacing.xs])
-                .style(move |_, status| panel_button_style(&button_tokens, focused, status))
-                .into(),
+                .style(move |_| {
+                    dock_entry_style(&style_tokens, focused, hovered, drag_target, dragging)
+                });
+            children.push(
+                mouse_area(styled_entry)
+                    .on_press(Message::DockEntryPressed(index))
+                    .on_right_press(Message::DockEntryContextMenu(index))
+                    .on_enter(Message::DockEntryHovered(index))
+                    .on_exit(Message::DockEntryUnhovered(index))
+                    .into(),
             );
         }
         let entries_row = row(children)
@@ -4493,6 +5171,205 @@ impl ShellApp {
         mouse_area(panel)
             .on_enter(Message::DockPointerEntered)
             .on_exit(Message::DockPointerLeft)
+            .on_move(Message::DockPointerMoved)
+            .on_release(Message::DockPointerReleased)
+            .into()
+    }
+
+    fn dock_menu_view(&self) -> Element<'_, Message> {
+        let tokens = &self.tokens;
+        let strings = self.strings;
+        let spacing = &tokens.spacing;
+        let size_body = tokens.typography.font_size_body;
+        let size_small = tokens.typography.font_size_small;
+        let Some(target) = &self.dock_menu.target else {
+            return empty_view();
+        };
+        let (title, icon_handle) = match target {
+            DockMenuTarget::Terminal => (
+                strings.dock_terminal_title.to_owned(),
+                icons::icon_handle_sized(&tokens.icons.terminal, 28),
+            ),
+            DockMenuTarget::Files => (
+                strings.dock_files_title.to_owned(),
+                icons::icon_handle_sized(&tokens.icons.files, 28),
+            ),
+            DockMenuTarget::Settings => (
+                strings.dock_settings_title.to_owned(),
+                icons::icon_handle_sized(&tokens.icons.settings, 28),
+            ),
+            DockMenuTarget::Application(index)
+            | DockMenuTarget::Running {
+                app_index: Some(index),
+                ..
+            } => {
+                if let Some(app) = self.applications.get(*index) {
+                    (app.name.clone(), application_icon_sized(app, tokens, 28))
+                } else {
+                    (
+                        strings.dock_untitled_window.to_owned(),
+                        icons::icon_handle_sized(&tokens.icons.launcher, 28),
+                    )
+                }
+            }
+            DockMenuTarget::Running {
+                key,
+                app_index: None,
+            } => (
+                key.clone(),
+                icons::icon_handle_sized(&tokens.icons.launcher, 28),
+            ),
+        };
+        let mut children: Vec<Element<'_, Message>> = Vec::new();
+        let title_tokens = tokens.clone();
+        children.push(
+            row![
+                image_widget(icon_handle.clone()).width(28).height(28),
+                text(title)
+                    .size(tokens.typography.font_size_large)
+                    .font(style::medium_font(tokens))
+                    .style(move |_| style::text_style(&title_tokens)),
+            ]
+            .spacing(spacing.small)
+            .align_y(Alignment::Center)
+            .width(Length::Fill)
+            .into(),
+        );
+        let windows = self.dock_menu_windows(target);
+        if windows.is_empty() {
+            let empty_tokens = tokens.clone();
+            children.push(
+                container(
+                    text(strings.dock_no_windows)
+                        .size(size_body)
+                        .style(move |_| style::muted_text_style(&empty_tokens)),
+                )
+                .padding([spacing.small, spacing.small])
+                .width(Length::Fill)
+                .into(),
+            );
+        } else {
+            let heading_tokens = tokens.clone();
+            children.push(
+                text(strings.dock_windows)
+                    .size(size_small)
+                    .font(style::medium_font(tokens))
+                    .style(move |_| style::muted_text_style(&heading_tokens))
+                    .into(),
+            );
+            let mut rows: Vec<Element<'_, Message>> = Vec::new();
+            for (toplevel, window_title, workspace, focused) in windows.iter() {
+                let window_button = components::icon_menu_row(
+                    tokens,
+                    icon_handle.clone(),
+                    20.0,
+                    window_title.clone(),
+                    workspace.clone(),
+                    *focused,
+                    Message::DockWindowFocus(*toplevel),
+                )
+                .width(Length::Fill);
+                let close_button = components::icon_button_sized(
+                    tokens,
+                    icons::icon_handle_sized(&tokens.icons.close, 14),
+                    14.0,
+                    6.0,
+                    Message::DockWindowClose(*toplevel),
+                    false,
+                );
+                rows.push(
+                    row![window_button, close_button]
+                        .spacing(spacing.xs)
+                        .align_y(Alignment::Center)
+                        .width(Length::Fill)
+                        .into(),
+                );
+            }
+            let list_height = (windows.len() as f32 * 48.0).clamp(48.0, 216.0);
+            children.push(
+                scrollable(column(rows).spacing(spacing.xs).width(Length::Fill))
+                    .height(Length::Fixed(list_height))
+                    .into(),
+            );
+        }
+        if windows.is_empty() && Self::dock_menu_target_static(target) {
+            children.push(
+                components::action_button(
+                    tokens,
+                    text(strings.dock_open)
+                        .size(size_body)
+                        .font(style::medium_font(tokens)),
+                    Message::DockMenuOpen,
+                    ActionButtonOptions::primary(),
+                )
+                .width(Length::Fill)
+                .into(),
+            );
+        }
+        let pin_index = match target {
+            DockMenuTarget::Application(index)
+            | DockMenuTarget::Running {
+                app_index: Some(index),
+                ..
+            } => Some(*index),
+            _ => None,
+        };
+        if let Some(index) = pin_index
+            && let Some(app) = self.applications.get(index)
+            && !Self::app_is_builtin(app)
+        {
+            let pinned = self.is_app_pinned(index);
+            let label = if pinned {
+                strings.dock_unpin
+            } else {
+                strings.dock_pin
+            };
+            children.push(
+                components::action_button(
+                    tokens,
+                    text(label).size(size_body).font(style::medium_font(tokens)),
+                    Message::DockMenuTogglePin,
+                    ActionButtonOptions::secondary(),
+                )
+                .width(Length::Fill)
+                .into(),
+            );
+        }
+        let card = components::card(
+            tokens,
+            column(children).spacing(spacing.medium).width(Length::Fill),
+        )
+        .width(Length::Fixed(DOCK_MENU_WIDTH))
+        .height(Length::Shrink);
+
+        let output_width = self.primary_output_width() as f32;
+        let output_height = self
+            .primary_output_id()
+            .and_then(|id| self.outputs.get(&id))
+            .map(|output| output.logical_size.1.max(1) as f32)
+            .unwrap_or(720.0);
+        let left = (self.dock_menu.anchor_x - DOCK_MENU_WIDTH / 2.0)
+            .clamp(8.0, (output_width - DOCK_MENU_WIDTH - 8.0).max(8.0));
+        let dock_bottom = if self.config.panel.is_bottom() {
+            self.panel_height as f32 + 8.0
+        } else {
+            8.0
+        };
+        let bottom_gap = (dock_bottom + DOCK_HEIGHT + 8.0).min((output_height - 80.0).max(8.0));
+        let card_layer = column![
+            Space::new().height(Length::Fill),
+            row![Space::new().width(Length::Fixed(left)), card].width(Length::Fill),
+            Space::new().height(Length::Fixed(bottom_gap)),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill);
+        let scrim_surface = container(Space::new().width(Length::Fill).height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill);
+        let scrim = mouse_area(scrim_surface).on_press(Message::CloseDockMenu);
+        stack([scrim.into(), card_layer.into()])
+            .width(Length::Fill)
+            .height(Length::Fill)
             .into()
     }
 
@@ -5141,18 +6018,36 @@ impl ShellApp {
                     continue;
                 };
                 let selected = position == self.launcher.selected;
-                rows.push(
-                    components::icon_menu_row(
+                let row_button = components::icon_menu_row(
+                    tokens,
+                    application_icon(app, tokens),
+                    24.0,
+                    app.name.clone(),
+                    app.comment.clone(),
+                    selected,
+                    Message::LauncherResult(position),
+                )
+                .width(Length::Fill);
+                if Self::app_is_builtin(app) {
+                    rows.push(row_button.into());
+                } else {
+                    let pinned = self.is_app_pinned(app_index);
+                    let pin_button = components::icon_button_sized(
                         tokens,
-                        application_icon(app, tokens),
-                        24.0,
-                        app.name.clone(),
-                        app.comment.clone(),
-                        selected,
-                        Message::LauncherResult(position),
-                    )
-                    .into(),
-                );
+                        icons::icon_handle_sized(&tokens.icons.pin, 16),
+                        16.0,
+                        6.0,
+                        Message::LauncherPinToggled(app_index),
+                        pinned,
+                    );
+                    rows.push(
+                        row![row_button, pin_button]
+                            .spacing(spacing.xs)
+                            .align_y(Alignment::Center)
+                            .width(Length::Fill)
+                            .into(),
+                    );
+                }
             }
             scrollable(column(rows).spacing(spacing.xs).width(Length::Fill))
                 .height(Length::Fixed(340.0))
@@ -5360,7 +6255,12 @@ fn redraw_scope_for(message: &Message, ids: &RedrawIds) -> RedrawScope {
         Message::DockTick(_)
         | Message::DockPointerEntered
         | Message::DockPointerLeft
-        | Message::DockEntryActivated(_) => match ids.dock {
+        | Message::DockPointerMoved(_)
+        | Message::DockPointerReleased
+        | Message::DockEntryActivated(_)
+        | Message::DockEntryPressed(_)
+        | Message::DockEntryHovered(_)
+        | Message::DockEntryUnhovered(_) => match ids.dock {
             Some(window) => RedrawScope::Window(window),
             None => RedrawScope::None,
         },
@@ -5517,6 +6417,8 @@ pub fn run_shell(locale: Locale) -> Result<(), String> {
             dock: DockState::default(),
             dock_margin: None,
             dock_size: None,
+            dock_menu: DockMenuState::default(),
+            dock_menu_window: None,
             dock_tick_tx: dock_tick_tx.clone(),
             dock_tick_slot: dock_tick_slot.clone(),
             desktop_icons: Vec::new(),
@@ -5725,6 +6627,8 @@ mod tests {
             dock: DockState::default(),
             dock_margin: None,
             dock_size: None,
+            dock_menu: DockMenuState::default(),
+            dock_menu_window: None,
             dock_tick_tx,
             dock_tick_slot: ChannelSlot::new(dock_tick_rx),
             desktop_icons: Vec::new(),
@@ -7424,5 +8328,401 @@ mod tests {
         let _ = app.view(panel_window);
         let _ = app.update(Message::Tray(Vec::new()));
         assert!(app.tray_items.is_empty());
+    }
+
+    /// REQ: FR-SHELL-015/032 — `[dock] order` sorts built-ins and pinned
+    /// entries, ignoring duplicates/unknowns, while omitted entries keep
+    /// canonical relative order.
+    #[test]
+    fn dock_order_resolution_is_stable() {
+        let mut app = test_app();
+        app.config.dock.pinned = vec!["app-a".to_owned(), "app-b".to_owned()];
+        app.config.dock.order = vec![
+            "foxycat-settings".to_owned(),
+            "app-b".to_owned(),
+            "foxycat-settings".to_owned(),
+            "missing.desktop".to_owned(),
+            "foxycat-terminal".to_owned(),
+        ];
+        let resolved = resolve_dock_entries(&app.config, &app.applications);
+        assert_eq!(
+            resolved,
+            vec![
+                DockEntryKind::Settings,
+                DockEntryKind::Application(1),
+                DockEntryKind::Terminal,
+                DockEntryKind::Files,
+                DockEntryKind::Application(0),
+            ]
+        );
+
+        app.config.dock.order.clear();
+        assert_eq!(
+            resolve_dock_entries(&app.config, &app.applications),
+            vec![
+                DockEntryKind::Terminal,
+                DockEntryKind::Files,
+                DockEntryKind::Settings,
+                DockEntryKind::Application(0),
+                DockEntryKind::Application(1),
+            ]
+        );
+    }
+
+    /// REQ: FR-SHELL-032 — launcher pin toggle keeps the launcher open, drag
+    /// reorder persists built-in/pinned order while running entries are not
+    /// draggable, and write failures roll back live state with a localized
+    /// error.
+    #[test]
+    fn dock_pin_launcher_drag_reorder_and_failure_rollback() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SettingsPaths::for_test_root(dir.path());
+        fs::create_dir_all(&paths.user_dir).unwrap();
+        fs::write(
+            paths.shell_user(),
+            "# dock comment\n[panel]\nposition = \"top\"\n\n[dock]\ncustom = \"keep\"\n",
+        )
+        .unwrap();
+        let mut app = test_app();
+        app.settings_paths = paths.clone();
+        app.outputs.insert(1, output_snapshot(1, "DP-1", (0, 0)));
+        let _ = app.reconcile_windows();
+        let _ = app.update(Message::ToggleLauncher);
+        assert!(app.launcher.open);
+
+        let _ = app.update(Message::LauncherPinToggled(1));
+        assert!(
+            app.launcher.open,
+            "pinning from the app list keeps launcher open"
+        );
+        assert_eq!(app.config.dock.pinned, vec!["app-b".to_owned()]);
+        assert!(app.is_app_pinned(1));
+        assert_eq!(
+            app.dock_entries,
+            vec![
+                DockEntryKind::Terminal,
+                DockEntryKind::Files,
+                DockEntryKind::Settings,
+                DockEntryKind::Application(1),
+            ]
+        );
+        let saved = fs::read_to_string(paths.shell_user()).unwrap();
+        assert!(saved.contains("# dock comment"), "{saved}");
+        assert!(saved.contains("custom = \"keep\""), "{saved}");
+        assert!(saved.contains("pinned = [\"app-b\"]"), "{saved}");
+        assert!(
+            saved.contains(
+                "order = [\"foxycat-terminal\", \"foxycat-files\", \"foxycat-settings\", \"app-b\"]"
+            ),
+            "{saved}"
+        );
+        assert!(app.launcher.error.is_none());
+
+        // Drag app-b pinned slot (index 3) to index 0 and drop.
+        let output_width = app.primary_output_width();
+        let source_x = app.dock_slot_center_x(output_width, 3).unwrap();
+        let target_x = app.dock_slot_center_x(output_width, 0).unwrap();
+        let _ = app.update(Message::DockPointerMoved(Point::new(source_x, 40.0)));
+        let _ = app.update(Message::DockEntryPressed(3));
+        let _ = app.update(Message::DockPointerMoved(Point::new(target_x, 40.0)));
+        let drag = app.dock.drag.expect("drag state");
+        assert!(drag.dragging);
+        assert_eq!(drag.target, 0);
+        let dock_window = app
+            .windows
+            .iter()
+            .find_map(|(window, role)| matches!(role, WindowRole::Dock { .. }).then_some(*window))
+            .expect("dock window");
+        let _ = app.view(dock_window);
+        app.sync_redraw_ids();
+        let ids = app
+            .redraw_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            redraw_scope_for(&Message::DockPointerMoved(Point::new(1.0, 2.0)), &ids),
+            RedrawScope::Window(dock_window)
+        );
+
+        let _ = app.update(Message::DockPointerReleased);
+        assert!(app.dock.drag.is_none());
+        assert_eq!(
+            app.dock_entries,
+            vec![
+                DockEntryKind::Application(1),
+                DockEntryKind::Terminal,
+                DockEntryKind::Files,
+                DockEntryKind::Settings,
+            ]
+        );
+        let saved = fs::read_to_string(paths.shell_user()).unwrap();
+        assert!(
+            saved.contains(
+                "order = [\"app-b\", \"foxycat-terminal\", \"foxycat-files\", \"foxycat-settings\"]"
+            ),
+            "{saved}"
+        );
+
+        // Running entries are not draggable and do not alter ordering.
+        app.wm_state = primary_snapshot_with_toplevels(vec![ToplevelInfo {
+            id: 30,
+            app_id: "app-a".to_owned(),
+            title: "Alpha".to_owned(),
+            workspace_id: None,
+        }]);
+        let entries = app.dock_display_entries();
+        let running_index = entries
+            .iter()
+            .position(|entry| matches!(entry.kind, DockDisplayKind::Running { .. }))
+            .expect("running entry");
+        let running_x = app.dock_slot_center_x(output_width, running_index).unwrap();
+        let _ = app.update(Message::DockPointerMoved(Point::new(running_x, 40.0)));
+        let _ = app.update(Message::DockEntryPressed(running_index));
+        let _ = app.update(Message::DockPointerMoved(Point::new(target_x, 40.0)));
+        assert!(!app.dock.drag.expect("drag state").dragging);
+        let before = app.dock_entries.clone();
+        let _ = app.update(Message::DockPointerReleased);
+        assert_eq!(app.dock_entries, before);
+        app.wm_state = ShellState::default();
+
+        // Unpin removes membership and order entry.
+        let _ = app.update(Message::LauncherPinToggled(1));
+        assert!(!app.is_app_pinned(1));
+        assert!(app.config.dock.pinned.is_empty());
+        let saved = fs::read_to_string(paths.shell_user()).unwrap();
+        assert!(!saved.contains("\"app-b\""), "{saved}");
+
+        // A write failure must keep the live dock and file unchanged.
+        let before_entries = app.dock_entries.clone();
+        let before_saved = fs::read_to_string(paths.shell_user()).unwrap();
+        let blocker = dir.path().join("not-a-directory");
+        fs::write(&blocker, "x").unwrap();
+        app.settings_paths.user_dir = blocker;
+        let _ = app.update(Message::LauncherPinToggled(0));
+        assert_eq!(app.dock_entries, before_entries);
+        assert!(!app.is_app_pinned(0));
+        assert!(
+            app.launcher
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains(app.strings.dock_update_failed)),
+            "write failure shows localized launcher error"
+        );
+        assert_eq!(
+            fs::read_to_string(paths.shell_user()).unwrap(),
+            before_saved
+        );
+    }
+
+    /// REQ: FR-SHELL-033 — right-click dock menu resolves windows with
+    /// focused-first ordering and workspace info, focuses/closes via WM IPC,
+    /// toggles pins, closes on Escape/scrim/target disappearance, and keeps the
+    /// dock visible while open.
+    #[test]
+    fn dock_context_menu_window_list_and_actions() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = SettingsPaths::for_test_root(dir.path());
+        fs::create_dir_all(&paths.user_dir).unwrap();
+        let mut app = test_app();
+        app.settings_paths = paths.clone();
+        app.outputs.insert(1, output_snapshot(1, "DP-1", (0, 0)));
+        let _ = app.reconcile_windows();
+        let mut snapshot = primary_snapshot_with_toplevels(vec![
+            ToplevelInfo {
+                id: 20,
+                app_id: "foxycat-terminal".to_owned(),
+                title: "   ".to_owned(),
+                workspace_id: Some(1),
+            },
+            ToplevelInfo {
+                id: 24,
+                app_id: "app-a".to_owned(),
+                title: "Alpha notes".to_owned(),
+                workspace_id: Some(1),
+            },
+            ToplevelInfo {
+                id: 21,
+                app_id: "app-a".to_owned(),
+                title: "Alpha focused".to_owned(),
+                workspace_id: Some(2),
+            },
+            ToplevelInfo {
+                id: 22,
+                app_id: "unknown-app".to_owned(),
+                title: "Unknown".to_owned(),
+                workspace_id: None,
+            },
+        ]);
+        snapshot.workspaces.insert(
+            1,
+            WorkspaceInfo {
+                id: 1,
+                name: "1".to_owned(),
+                active: false,
+            },
+        );
+        snapshot.workspaces.insert(
+            2,
+            WorkspaceInfo {
+                id: 2,
+                name: "2".to_owned(),
+                active: true,
+            },
+        );
+        snapshot.focused_toplevel = Some(21);
+        app.wm_state = snapshot;
+        let (wm_commands, mut wm_rx) = iced::futures::channel::mpsc::unbounded();
+        app.wm_commands = wm_commands;
+
+        // Built-in entry menu shows untitled fallback and no pin action.
+        let _ = app.update(Message::DockEntryContextMenu(0));
+        assert_eq!(app.dock_menu.target, Some(DockMenuTarget::Terminal));
+        let menu_window = app.dock_menu_window.expect("dock menu window");
+        assert!(
+            app.windows
+                .values()
+                .any(|role| matches!(role, WindowRole::DockMenu { output_id: 1 }))
+        );
+        let terminal_windows = app.dock_menu_windows(&DockMenuTarget::Terminal);
+        assert_eq!(terminal_windows.len(), 1);
+        assert_eq!(terminal_windows[0].1, app.strings.dock_untitled_window);
+        assert_eq!(terminal_windows[0].2.as_deref(), Some("1"));
+        let _ = app.view(menu_window);
+        let _ = app.update(Message::KeyPressed {
+            window: menu_window,
+            key: ShellKey::Escape,
+        });
+        assert!(app.dock_menu.target.is_none());
+        assert!(app.dock_menu_window.is_none());
+
+        // Running app-a entry (index 3) lists both windows focused-first.
+        let entries = app.dock_display_entries();
+        let alpha_index = entries
+            .iter()
+            .position(|entry| {
+                matches!(
+                    &entry.kind,
+                    DockDisplayKind::Running { key, app_index: Some(0), .. } if key == "app-a"
+                )
+            })
+            .expect("running app-a entry");
+        app.dock.progress = 1.0;
+        app.dock.hovered = false;
+        let _ = app.update(Message::DockEntryContextMenu(alpha_index));
+        assert_eq!(
+            app.dock_menu.target,
+            Some(DockMenuTarget::Running {
+                key: "app-a".to_owned(),
+                app_index: Some(0),
+            })
+        );
+        assert!(app.dock_menu_window.is_some());
+        let windows = app.dock_menu_windows(app.dock_menu.target.as_ref().unwrap());
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].0, 21, "focused window first");
+        assert!(windows[0].3);
+        assert_eq!(windows[0].2.as_deref(), Some("2"));
+        assert_eq!(windows[1].0, 24);
+        assert_eq!(windows[1].2.as_deref(), Some("1"));
+        let menu_window = app.dock_menu_window.expect("menu window");
+        let _ = app.view(menu_window);
+        // The dock must stay slid up while the context menu is open.
+        let hide_generation = app.dock.hide_generation;
+        let _ = app.update(Message::DockTick(DockTick {
+            generation: hide_generation,
+            kind: DockTickKind::Hide,
+        }));
+        assert_eq!(app.dock.progress, 1.0);
+
+        let _ = app.update(Message::DockWindowFocus(21));
+        assert_eq!(wm_rx.try_recv(), Ok(WmIpcCommand::FocusToplevel(21)));
+        assert!(app.dock_menu.target.is_none());
+
+        // Close action sends close_toplevel and closes the menu.
+        let entries = app.dock_display_entries();
+        let alpha_index = entries
+            .iter()
+            .position(|entry| {
+                matches!(
+                    &entry.kind,
+                    DockDisplayKind::Running { key, .. } if key == "app-a"
+                )
+            })
+            .unwrap();
+        let _ = app.update(Message::DockEntryContextMenu(alpha_index));
+        let _ = app.update(Message::DockWindowClose(24));
+        assert_eq!(wm_rx.try_recv(), Ok(WmIpcCommand::CloseToplevel(24)));
+        assert!(app.dock_menu.target.is_none());
+
+        // Pin toggle from the running entry menu persists and turns the entry
+        // into a static pinned entry; menu target disappears/closes.
+        let entries = app.dock_display_entries();
+        let alpha_index = entries
+            .iter()
+            .position(|entry| {
+                matches!(
+                    &entry.kind,
+                    DockDisplayKind::Running { key, .. } if key == "app-a"
+                )
+            })
+            .unwrap();
+        let _ = app.update(Message::DockEntryContextMenu(alpha_index));
+        let _ = app.update(Message::DockMenuTogglePin);
+        assert!(app.is_app_pinned(0));
+        assert!(app.config.dock.pinned.contains(&"app-a".to_owned()));
+        assert!(app.dock_menu.target.is_none());
+        let pinned_index = app
+            .dock_display_entries()
+            .iter()
+            .position(|entry| matches!(entry.kind, DockDisplayKind::Application(0)))
+            .expect("pinned entry");
+        let _ = app.update(Message::DockEntryContextMenu(pinned_index));
+        assert_eq!(app.dock_menu.target, Some(DockMenuTarget::Application(0)));
+        let pinned_windows = app.dock_menu_windows(app.dock_menu.target.as_ref().unwrap());
+        assert_eq!(pinned_windows.len(), 2);
+        let _ = app.update(Message::DockMenuTogglePin);
+        assert!(!app.is_app_pinned(0));
+        assert!(app.dock_menu.target.is_none());
+        assert!(
+            !fs::read_to_string(paths.shell_user())
+                .unwrap()
+                .contains("pinned = [\"app-a\"]")
+        );
+
+        // Target disappearance closes the menu automatically on WM events.
+        app.wm_state = primary_snapshot_with_toplevels(vec![
+            ToplevelInfo {
+                id: 24,
+                app_id: "app-a".to_owned(),
+                title: "Alpha notes".to_owned(),
+                workspace_id: Some(1),
+            },
+            ToplevelInfo {
+                id: 21,
+                app_id: "app-a".to_owned(),
+                title: "Alpha focused".to_owned(),
+                workspace_id: Some(2),
+            },
+        ]);
+        app.wm_state.focused_toplevel = Some(21);
+        let alpha_index = app
+            .dock_display_entries()
+            .iter()
+            .position(|entry| matches!(entry.kind, DockDisplayKind::Running { .. }))
+            .unwrap();
+        let _ = app.update(Message::DockEntryContextMenu(alpha_index));
+        assert!(app.dock_menu.target.is_some());
+        let _ = app.update(Message::Wm(WmIpcEvent::ToplevelRemoved { id: 24 }));
+        assert!(app.dock_menu.target.is_some(), "still one window remains");
+        let _ = app.update(Message::Wm(WmIpcEvent::ToplevelRemoved { id: 21 }));
+        assert!(app.dock_menu.target.is_none());
+        assert!(app.dock_menu_window.is_none());
+
+        // Reopen and close via the transparent scrim action.
+        let _ = app.update(Message::DockEntryContextMenu(0));
+        assert!(app.dock_menu.target.is_some());
+        let _ = app.update(Message::CloseDockMenu);
+        assert!(app.dock_menu.target.is_none());
     }
 }

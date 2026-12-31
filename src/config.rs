@@ -58,6 +58,9 @@ pub struct DockConfig {
     pub enabled: bool,
     /// Desktop file IDs appended after built-in dock entries.
     pub pinned: Vec<String>,
+    /// Optional explicit dock entry order (built-in IDs and pinned desktop
+    /// file IDs). Empty means built-ins in canonical order then `pinned`.
+    pub order: Vec<String>,
 }
 
 impl Default for DockConfig {
@@ -65,6 +68,7 @@ impl Default for DockConfig {
         Self {
             enabled: true,
             pinned: Vec::new(),
+            order: Vec::new(),
         }
     }
 }
@@ -93,15 +97,20 @@ impl ConfigSchema for ShellConfig {
                 "must be \"top\" or \"bottom\"",
             ));
         }
-        for (index, desktop_id) in self.dock.pinned.iter().enumerate() {
-            if desktop_id.trim().is_empty()
-                || desktop_id != desktop_id.trim()
-                || desktop_id.chars().any(char::is_control)
-            {
-                issues.push(Constraint::error(
-                    format!("dock.pinned[{index}]"),
-                    "must be a non-empty desktop file ID without control characters",
-                ));
+        for (field, entries) in [
+            ("dock.pinned", &self.dock.pinned),
+            ("dock.order", &self.dock.order),
+        ] {
+            for (index, entry_id) in entries.iter().enumerate() {
+                if entry_id.trim().is_empty()
+                    || entry_id != entry_id.trim()
+                    || entry_id.chars().any(char::is_control)
+                {
+                    issues.push(Constraint::error(
+                        format!("{field}[{index}]"),
+                        "must be a non-empty desktop file ID without control characters",
+                    ));
+                }
             }
         }
         if let Some(image) = &self.background.image {
@@ -184,6 +193,7 @@ mod tests {
         assert_eq!(loaded.config.background.image, None);
         assert!(loaded.config.dock.enabled);
         assert!(loaded.config.dock.pinned.is_empty());
+        assert!(loaded.config.dock.order.is_empty());
         assert!(loaded.config.desktop.show_icons);
         assert!(!loaded.has_errors());
         assert!(loaded.diagnostics.is_empty());
@@ -280,6 +290,35 @@ mod tests {
             loaded
                 .errors()
                 .any(|diagnostic| { diagnostic.key_path.as_deref() == Some("dock.pinned[0]") })
+        );
+
+        fs::write(
+            root.join("etc/shell.toml"),
+            "[dock]\npinned = [\"firefox.desktop\"]\norder = [\"foxycat-files\", \" \"]\n",
+        )
+        .unwrap();
+        let loaded = load_shell_config_from(&options(root));
+        assert!(loaded.has_errors());
+        assert!(
+            loaded
+                .errors()
+                .any(|diagnostic| { diagnostic.key_path.as_deref() == Some("dock.order[1]") })
+        );
+
+        fs::write(
+            root.join("etc/shell.toml"),
+            "[dock]\npinned = [\"firefox.desktop\"]\norder = [\"foxycat-files\", \"firefox.desktop\", \"foxycat-terminal\"]\n",
+        )
+        .unwrap();
+        let loaded = load_shell_config_from(&options(root));
+        assert!(!loaded.has_errors());
+        assert_eq!(
+            loaded.config.dock.order,
+            vec![
+                "foxycat-files".to_owned(),
+                "firefox.desktop".to_owned(),
+                "foxycat-terminal".to_owned(),
+            ]
         );
     }
 
