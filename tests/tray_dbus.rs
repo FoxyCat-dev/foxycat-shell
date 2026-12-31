@@ -9,10 +9,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use foxycat_shell::tray::{
-    ITEM_PATH, TrayCommand, TrayItem, WATCHER_INTERFACE, WATCHER_PATH, WATCHER_SERVICE,
-    connect_status_notifier_watcher, spawn_tray_service_at,
+    ITEM_PATH, TrayCommand, TrayItem, TrayMenuEvent, WATCHER_INTERFACE, WATCHER_PATH,
+    WATCHER_SERVICE, connect_status_notifier_watcher, spawn_tray_service_at,
+    spawn_tray_service_with_menu_at,
 };
-use zbus::zvariant::OwnedObjectPath;
+use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 struct ProcessGuard(Child);
 
@@ -53,6 +54,7 @@ struct FakeItem {
     secondary: Arc<AtomicUsize>,
     menu: Arc<AtomicUsize>,
     scroll: Arc<Mutex<Option<(i32, String)>>>,
+    context_menu_unsupported: bool,
 }
 
 #[zbus::interface(name = "org.kde.StatusNotifierItem")]
@@ -110,7 +112,7 @@ impl FakeItem {
 
     #[zbus(property)]
     fn menu(&self) -> OwnedObjectPath {
-        OwnedObjectPath::try_from("/").unwrap()
+        OwnedObjectPath::try_from("/MenuBar").unwrap()
     }
 
     fn activate(&self, _x: i32, _y: i32) {
@@ -121,8 +123,15 @@ impl FakeItem {
         self.secondary.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn context_menu(&self, _x: i32, _y: i32) {
+    fn context_menu(&self, _x: i32, _y: i32) -> zbus::fdo::Result<()> {
         self.menu.fetch_add(1, Ordering::SeqCst);
+        if self.context_menu_unsupported {
+            Err(zbus::fdo::Error::UnknownMethod(
+                "Not supported, please use `menu`".to_owned(),
+            ))
+        } else {
+            Ok(())
+        }
     }
 
     fn scroll(&self, delta: i32, orientation: String) {
@@ -211,6 +220,7 @@ fn watcher_registers_dispatches_and_cleans_up_items() {
         secondary: secondary.clone(),
         menu: menu.clone(),
         scroll: scroll.clone(),
+        context_menu_unsupported: false,
     };
     let service_name = "org.foxycat.TestTrayItem";
     let item_connection = zbus::block_on(async {
@@ -318,5 +328,199 @@ fn watcher_registers_dispatches_and_cleans_up_items() {
             .get_property::<Vec<String>>("RegisteredStatusNotifierItems")
             .unwrap()
             .is_empty()
+    );
+}
+
+#[derive(Clone)]
+struct FakeMenu {
+    events: Arc<Mutex<Vec<(i32, String)>>>,
+}
+
+fn owned(value: Value<'static>) -> OwnedValue {
+    OwnedValue::try_from(value).unwrap()
+}
+
+fn menu_node(
+    id: i32,
+    props: std::collections::HashMap<String, OwnedValue>,
+    children: Vec<OwnedValue>,
+) -> OwnedValue {
+    owned(Value::from((id, props, children)))
+}
+
+type MenuReply = (
+    u32,
+    (
+        i32,
+        std::collections::HashMap<String, OwnedValue>,
+        Vec<OwnedValue>,
+    ),
+);
+
+#[zbus::interface(name = "com.canonical.dbusmenu")]
+impl FakeMenu {
+    fn about_to_show(&self, _id: i32) -> bool {
+        true
+    }
+
+    fn get_layout(
+        &self,
+        _parent_id: i32,
+        _recursion_depth: i32,
+        _property_names: Vec<String>,
+    ) -> zbus::fdo::Result<MenuReply> {
+        let mut open_props = std::collections::HashMap::new();
+        open_props.insert(
+            "label".to_owned(),
+            owned(Value::from("Open Discord".to_owned())),
+        );
+        open_props.insert("enabled".to_owned(), owned(Value::from(true)));
+        let mut separator_props = std::collections::HashMap::new();
+        separator_props.insert(
+            "type".to_owned(),
+            owned(Value::from("separator".to_owned())),
+        );
+        let mut check_props = std::collections::HashMap::new();
+        check_props.insert(
+            "label".to_owned(),
+            owned(Value::from("Show status".to_owned())),
+        );
+        check_props.insert(
+            "toggle-type".to_owned(),
+            owned(Value::from("checkmark".to_owned())),
+        );
+        check_props.insert("toggle-state".to_owned(), owned(Value::from(1i32)));
+        let mut parent_props = std::collections::HashMap::new();
+        parent_props.insert("label".to_owned(), owned(Value::from("More".to_owned())));
+        parent_props.insert(
+            "children-display".to_owned(),
+            owned(Value::from("submenu".to_owned())),
+        );
+        let mut child_props = std::collections::HashMap::new();
+        child_props.insert(
+            "label".to_owned(),
+            owned(Value::from("Disabled item".to_owned())),
+        );
+        child_props.insert("enabled".to_owned(), owned(Value::from(false)));
+        let children = vec![
+            menu_node(1, open_props, Vec::new()),
+            menu_node(2, separator_props, Vec::new()),
+            menu_node(3, check_props, Vec::new()),
+            menu_node(4, parent_props, vec![menu_node(5, child_props, Vec::new())]),
+        ];
+        let mut root_props = std::collections::HashMap::new();
+        root_props.insert(
+            "children-display".to_owned(),
+            owned(Value::from("submenu".to_owned())),
+        );
+        Ok((0, (0, root_props, children)))
+    }
+
+    fn event(
+        &self,
+        id: i32,
+        event_id: String,
+        _data: OwnedValue,
+        _timestamp: u32,
+    ) -> zbus::fdo::Result<()> {
+        self.events.lock().unwrap().push((id, event_id));
+        Ok(())
+    }
+}
+
+/// REQ: FR-SHELL-030 (DBusMenu fallback) — unsupported SNI ContextMenu falls
+/// back to com.canonical.dbusmenu GetLayout parsing (standard/separator/check/
+/// nested/disabled) and dispatches clicked events.
+#[test]
+fn dbusmenu_fallback_fetches_layout_and_dispatches_click() {
+    let temp = tempfile::tempdir().unwrap();
+    let (_bus, address) = spawn_private_bus(temp.path());
+    let (handle, mut items_rx, mut menu_rx) =
+        spawn_tray_service_with_menu_at(Some(address.clone()));
+    let proxy = wait_watcher(&address);
+
+    let service_name = "org.foxycat.TestFallbackTray";
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let item = FakeItem {
+        status: Arc::new(Mutex::new("Active".to_owned())),
+        title: Arc::new(Mutex::new("Discord".to_owned())),
+        activation: Arc::new(AtomicUsize::new(0)),
+        secondary: Arc::new(AtomicUsize::new(0)),
+        menu: Arc::new(AtomicUsize::new(0)),
+        scroll: Arc::new(Mutex::new(None)),
+        context_menu_unsupported: true,
+    };
+    let _connection = zbus::block_on(async {
+        let connection = zbus::connection::Builder::address(address.as_str())
+            .unwrap()
+            .serve_at(ITEM_PATH, item)
+            .unwrap()
+            .serve_at(
+                "/MenuBar",
+                FakeMenu {
+                    events: events.clone(),
+                },
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        connection.request_name(service_name).await.unwrap();
+        connection
+    });
+    proxy
+        .call_method("RegisterStatusNotifierItem", &(service_name,))
+        .unwrap();
+    let mut latest: Vec<TrayItem> = Vec::new();
+    wait_for(Duration::from_secs(5), || {
+        while let Ok(items) = items_rx.try_recv() {
+            latest = items;
+        }
+        latest
+            .iter()
+            .any(|item| item.key == service_name)
+            .then_some(())
+    })
+    .expect("tray item did not register");
+
+    handle.dispatch(TrayCommand::ContextMenu(service_name.to_owned()));
+    let menu = wait_for(Duration::from_secs(5), || match menu_rx.try_recv() {
+        Ok(TrayMenuEvent::Open(menu)) => Some(menu),
+        Ok(other) => panic!("unexpected tray menu event {other:?}"),
+        Err(_) => None,
+    })
+    .expect("DBusMenu fallback did not publish a menu");
+    assert_eq!(menu.key, service_name);
+    assert_eq!(menu.object_path, "/MenuBar");
+    assert_eq!(menu.items.len(), 4);
+    assert_eq!(
+        (menu.items[0].id, menu.items[0].label.as_str()),
+        (1, "Open Discord")
+    );
+    assert!(menu.items[0].enabled);
+    assert_eq!(menu.items[1].item_type, "separator");
+    assert_eq!(menu.items[2].toggle_type.as_deref(), Some("checkmark"));
+    assert_eq!(menu.items[2].toggle_state, Some(1));
+    assert_eq!(menu.items[3].label, "More");
+    assert_eq!(menu.items[3].children.len(), 1);
+    assert_eq!(menu.items[3].children[0].id, 5);
+    assert!(!menu.items[3].children[0].enabled);
+
+    handle.dispatch(TrayCommand::MenuEvent {
+        key: service_name.to_owned(),
+        menu_path: menu.object_path,
+        item_id: 1,
+    });
+    assert!(
+        wait_for(Duration::from_secs(5), || {
+            events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(id, event)| *id == 1 && event == "clicked")
+                .then_some(())
+        })
+        .is_some(),
+        "clicked DBusMenu event was not delivered"
     );
 }

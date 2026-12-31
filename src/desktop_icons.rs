@@ -346,6 +346,7 @@ mod tests {
                 icon: None,
                 terminal: false,
                 path: None,
+                startup_wm_class: None,
             }),
         };
         assert!(open_desktop_icon(&missing_app).is_err());
