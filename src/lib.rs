@@ -20,5 +20,6 @@ pub mod network;
 pub mod notifications;
 pub mod pam;
 pub mod settings;
+pub mod tray;
 pub mod ui;
 pub mod wm_ipc;

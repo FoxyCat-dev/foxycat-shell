@@ -27,7 +27,11 @@ toml = "1"
 toml_edit = "0.25"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-zbus = { version = "5.19", default-features = false, features = ["async-io"] }
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
+
+[patch.crates-io]
+# Local ARGB8888 Wayland shm override for genuine alpha on rounded layer-shell surfaces.
+softbuffer = { path = "vendor/softbuffer" }
 
 [dev-dependencies]
 png = "0.18"
