@@ -25,12 +25,20 @@ const POLL_INTERVAL_MS: i32 = 50;
 const MAX_BACKOFF: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, PartialEq, Default)]
+pub struct WindowSwitcherState {
+    pub active: bool,
+    pub selected_toplevel: Option<u64>,
+    pub toplevels: Vec<ToplevelInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct ShellState {
     pub connected: bool,
     pub workspaces: BTreeMap<u64, WorkspaceInfo>,
     pub outputs: BTreeMap<u64, OutputInfo>,
     pub toplevels: BTreeMap<u64, ToplevelInfo>,
     pub focused_toplevel: Option<u64>,
+    pub window_switcher: WindowSwitcherState,
 }
 
 impl ShellState {
@@ -57,6 +65,7 @@ impl ShellState {
             self.toplevels.insert(toplevel.id, toplevel);
         }
         self.focused_toplevel = snapshot.focused_toplevel;
+        self.window_switcher = WindowSwitcherState::default();
     }
 
     /// Applies one IPC event to the shell model.
@@ -85,6 +94,17 @@ impl ShellState {
             }
             WmIpcEvent::FocusChanged { toplevel_id } => {
                 self.focused_toplevel = *toplevel_id;
+            }
+            WmIpcEvent::WindowSwitcherUpdated {
+                active,
+                selected_toplevel,
+                toplevels,
+            } => {
+                self.window_switcher = WindowSwitcherState {
+                    active: *active,
+                    selected_toplevel: *selected_toplevel,
+                    toplevels: toplevels.clone(),
+                };
             }
             WmIpcEvent::Response(_) | WmIpcEvent::ServerError { .. } => {}
         }
@@ -132,15 +152,37 @@ impl ShellState {
 pub enum WmIpcEvent {
     Connected,
     Snapshot(ShellState),
-    WorkspaceUpdated { workspace: WorkspaceInfo },
-    WorkspaceRemoved { id: u64 },
-    OutputUpdated { output: OutputInfo },
-    OutputRemoved { id: u64 },
-    ToplevelUpdated { toplevel: ToplevelInfo },
-    ToplevelRemoved { id: u64 },
-    FocusChanged { toplevel_id: Option<u64> },
+    WorkspaceUpdated {
+        workspace: WorkspaceInfo,
+    },
+    WorkspaceRemoved {
+        id: u64,
+    },
+    OutputUpdated {
+        output: OutputInfo,
+    },
+    OutputRemoved {
+        id: u64,
+    },
+    ToplevelUpdated {
+        toplevel: ToplevelInfo,
+    },
+    ToplevelRemoved {
+        id: u64,
+    },
+    FocusChanged {
+        toplevel_id: Option<u64>,
+    },
+    WindowSwitcherUpdated {
+        active: bool,
+        selected_toplevel: Option<u64>,
+        toplevels: Vec<ToplevelInfo>,
+    },
     Response(Response),
-    ServerError { code: String, message: String },
+    ServerError {
+        code: String,
+        message: String,
+    },
     Disconnected(String),
 }
 
@@ -194,6 +236,15 @@ fn server_message_to_event(message: ServerMessage) -> Option<WmIpcEvent> {
         ServerMessage::FocusChanged { toplevel_id } => {
             Some(WmIpcEvent::FocusChanged { toplevel_id })
         }
+        ServerMessage::WindowSwitcherUpdated {
+            active,
+            selected_toplevel,
+            toplevels,
+        } => Some(WmIpcEvent::WindowSwitcherUpdated {
+            active,
+            selected_toplevel,
+            toplevels,
+        }),
         ServerMessage::Response(response) => Some(WmIpcEvent::Response(response)),
         ServerMessage::Error { code, message } => Some(WmIpcEvent::ServerError { code, message }),
         ServerMessage::Welcome { .. } | ServerMessage::Snapshot(_) => None,

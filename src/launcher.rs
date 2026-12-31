@@ -27,6 +27,7 @@ pub struct Application {
     pub icon: Option<String>,
     pub terminal: bool,
     pub path: Option<PathBuf>,
+    pub startup_wm_class: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +38,25 @@ pub struct LaunchSpec {
 }
 
 impl Application {
+    /// Matches this desktop entry against a WM `app_id`/X11 `WM_CLASS` using
+    /// the desktop file ID, its stem, or `StartupWMClass` (case-insensitive).
+    pub fn matches_window_app_id(&self, app_id: &str) -> bool {
+        let app_id = app_id.trim();
+        if app_id.is_empty() {
+            return false;
+        }
+        let stem = self
+            .desktop_id
+            .strip_suffix(".desktop")
+            .unwrap_or(&self.desktop_id);
+        self.desktop_id.eq_ignore_ascii_case(app_id)
+            || stem.eq_ignore_ascii_case(app_id)
+            || self
+                .startup_wm_class
+                .as_deref()
+                .is_some_and(|class| class.trim().eq_ignore_ascii_case(app_id))
+    }
+
     /// Builds the command used to launch this application. `Terminal=true`
     /// entries run through `foxycat-terminal -e <command...>`.
     pub fn launch_spec(&self, terminal_program: &str) -> Option<LaunchSpec> {
@@ -114,6 +134,7 @@ struct ParsedEntry {
     no_display: bool,
     only_show_in: Vec<String>,
     not_show_in: Vec<String>,
+    startup_wm_class: Option<String>,
 }
 
 /// Discovers valid `Type=Application` entries using the supplied environment
@@ -121,6 +142,30 @@ struct ParsedEntry {
 pub fn discover_applications(
     env: impl Fn(&str) -> Option<OsString>,
     locale: Locale,
+) -> Vec<Application> {
+    discover_applications_filtered(env, locale, false)
+}
+
+/// Discovers installed `Type=Application` entries including `NoDisplay=true`
+/// entries that are hidden from the launcher but needed to resolve icons/names
+/// for running windows and dock pins (still excluding `Hidden=true`).
+pub fn discover_installed_applications(
+    env: impl Fn(&str) -> Option<OsString>,
+    locale: Locale,
+) -> Vec<Application> {
+    discover_applications_filtered(env, locale, true)
+}
+
+/// Discovers installed entries (including `NoDisplay=true`) using the process
+/// environment.
+pub fn discover_installed_applications_from_env(locale: Locale) -> Vec<Application> {
+    discover_installed_applications(|key| std::env::var_os(key), locale)
+}
+
+fn discover_applications_filtered(
+    env: impl Fn(&str) -> Option<OsString>,
+    locale: Locale,
+    include_no_display: bool,
 ) -> Vec<Application> {
     let mut app_dirs: Vec<OsString> = Vec::new();
     match env("XDG_DATA_HOME") {
@@ -178,7 +223,7 @@ pub fn discover_applications(
                 continue;
             };
             let parsed = parse_entry(&text, locale);
-            if parsed.hidden || parsed.no_display {
+            if parsed.hidden || (parsed.no_display && !include_no_display) {
                 continue;
             }
             if parsed.only_show_in.iter().any(|name| !name.is_empty())
@@ -225,6 +270,7 @@ pub fn discover_applications(
                 icon: parsed.icon.filter(|icon| !icon.trim().is_empty()),
                 terminal: parsed.terminal,
                 path: parsed.path,
+                startup_wm_class: parsed.startup_wm_class,
             });
         }
     }
@@ -271,6 +317,7 @@ pub fn load_desktop_application(
         icon: parsed.icon.filter(|icon| !icon.trim().is_empty()),
         terminal: parsed.terminal,
         path: parsed.path,
+        startup_wm_class: parsed.startup_wm_class,
     })
 }
 
@@ -366,6 +413,7 @@ fn parse_entry(text: &str, locale: Locale) -> ParsedEntry {
         no_display: false,
         only_show_in: Vec::new(),
         not_show_in: Vec::new(),
+        startup_wm_class: None,
     };
     let mut entry_type: Option<String> = None;
     let mut name_localized: Option<String> = None;
@@ -408,6 +456,12 @@ fn parse_entry(text: &str, locale: Locale) -> ParsedEntry {
             "NoDisplay" => entry.no_display = value.eq_ignore_ascii_case("true"),
             "OnlyShowIn" => entry.only_show_in = parse_list(value),
             "NotShowIn" => entry.not_show_in = parse_list(value),
+            "StartupWMClass" => {
+                let class = unescape_desktop_string(value);
+                if !class.trim().is_empty() {
+                    entry.startup_wm_class = Some(class.trim().to_owned());
+                }
+            }
             _ => {
                 if let Some(localized_key) = key
                     .strip_prefix("Name[")
@@ -789,6 +843,7 @@ mod tests {
             icon: None,
             terminal,
             path: path.map(PathBuf::from),
+            startup_wm_class: None,
         }
     }
 
@@ -1062,5 +1117,46 @@ mod tests {
         );
         assert_eq!(resolve_icon_path(Some("missing"), env_from(&pairs)), None);
         assert_eq!(resolve_icon_path(None, env_from(&pairs)), None);
+    }
+
+    /// REQ: FR-SHELL-029 — installed-entry discovery includes `NoDisplay=true`
+    /// entries for running-window/dock metadata and parses `StartupWMClass`
+    /// for app-id matching (Discord/Unity Hub style).
+    #[test]
+    fn installed_catalog_keeps_no_display_and_reads_startup_wm_class() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "home/applications/com.discord.libdiscord.desktop",
+            "[Desktop Entry]\nType=Application\nName=Discord\nExec=discord\nNoDisplay=true\nStartupWMClass=com.discord.libdiscord\n",
+        );
+        write(
+            root,
+            "home/applications/unityhub.desktop",
+            "[Desktop Entry]\nType=Application\nName=Unity Hub\nExec=unityhub\nStartupWMClass=UnityHubWM\n",
+        );
+        let pairs = [
+            ("HOME", root.join("no-home").display().to_string()),
+            ("XDG_DATA_HOME", root.join("home").display().to_string()),
+            ("XDG_DATA_DIRS", root.join("sys").display().to_string()),
+            ("PATH", "/usr/bin".to_owned()),
+            ("XDG_CURRENT_DESKTOP", "FoxyCat".to_owned()),
+        ];
+        let visible = discover_applications(env_from(&pairs), Locale::En);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].desktop_id, "unityhub");
+        assert_eq!(visible[0].startup_wm_class.as_deref(), Some("UnityHubWM"));
+        assert!(visible[0].matches_window_app_id("UnityHubWM"));
+        assert!(visible[0].matches_window_app_id("unityhub"));
+
+        let installed = discover_installed_applications(env_from(&pairs), Locale::En);
+        assert_eq!(installed.len(), 2);
+        let discord = installed
+            .iter()
+            .find(|app| app.desktop_id == "com.discord.libdiscord")
+            .expect("NoDisplay entry available for running metadata");
+        assert_eq!(discord.name, "Discord");
+        assert!(discord.matches_window_app_id("com.discord.libdiscord"));
     }
 }

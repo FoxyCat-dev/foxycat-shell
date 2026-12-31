@@ -118,6 +118,25 @@ fn wm_client_handshakes_tracks_events_sends_commands_and_reconnects() {
         next_event(&mut event_rx),
         WmIpcEvent::WorkspaceRemoved { id: 1 }
     );
+    let switcher_toplevels = vec![toplevel(10, "Renamed")];
+    server_handle.broadcast_window_switcher(true, Some(10), switcher_toplevels.clone());
+    assert_eq!(
+        next_event(&mut event_rx),
+        WmIpcEvent::WindowSwitcherUpdated {
+            active: true,
+            selected_toplevel: Some(10),
+            toplevels: switcher_toplevels,
+        }
+    );
+    server_handle.broadcast_window_switcher(false, None, Vec::new());
+    assert_eq!(
+        next_event(&mut event_rx),
+        WmIpcEvent::WindowSwitcherUpdated {
+            active: false,
+            selected_toplevel: None,
+            toplevels: Vec::new(),
+        }
+    );
 
     command_tx
         .unbounded_send(WmIpcCommand::ActivateWorkspace(5))

@@ -158,6 +158,8 @@ pub struct ShellStrings {
     pub dock_terminal_title: &'static str,
     pub dock_files_title: &'static str,
     pub dock_settings_title: &'static str,
+    pub tray_menu_failed: &'static str,
+    pub tray_menu_empty: &'static str,
 }
 
 const EN: ShellStrings = ShellStrings {
@@ -303,6 +305,8 @@ const EN: ShellStrings = ShellStrings {
     dock_terminal_title: "Terminal",
     dock_files_title: "Files",
     dock_settings_title: "Settings",
+    tray_menu_failed: "Could not open tray menu",
+    tray_menu_empty: "No menu items",
 };
 
 const JA: ShellStrings = ShellStrings {
@@ -448,6 +452,8 @@ const JA: ShellStrings = ShellStrings {
     dock_terminal_title: "ターミナル",
     dock_files_title: "ファイル",
     dock_settings_title: "設定",
+    tray_menu_failed: "トレイメニューを開けませんでした",
+    tray_menu_empty: "メニュー項目がありません",
 };
 
 impl ShellStrings {

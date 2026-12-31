@@ -19,7 +19,7 @@ use zbus::blocking::{Connection, MessageIterator, Proxy as BlockingProxy};
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
 use zbus::message::Header;
 use zbus::object_server::SignalEmitter;
-use zbus::zvariant::OwnedObjectPath;
+use zbus::zvariant::{Dict, OwnedObjectPath, Structure, Value};
 use zbus::{MatchRule, message};
 
 pub const WATCHER_SERVICE: &str = "org.kde.StatusNotifierWatcher";
@@ -27,6 +27,7 @@ pub const WATCHER_PATH: &str = "/StatusNotifierWatcher";
 pub const WATCHER_INTERFACE: &str = "org.kde.StatusNotifierWatcher";
 pub const ITEM_INTERFACE: &str = "org.kde.StatusNotifierItem";
 pub const ITEM_PATH: &str = "/StatusNotifierItem";
+pub const DBUSMENU_INTERFACE: &str = "com.canonical.dbusmenu";
 const REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 const TARGET_ICON_SIZE: u32 = 22;
 const MAX_PIXMAP_DIMENSION: u32 = 512;
@@ -85,11 +86,46 @@ impl TrayItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayMenuItem {
+    pub id: i32,
+    pub label: String,
+    pub item_type: String,
+    pub enabled: bool,
+    pub visible: bool,
+    pub toggle_type: Option<String>,
+    pub toggle_state: Option<i32>,
+    pub children: Vec<TrayMenuItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayContextMenu {
+    pub key: String,
+    pub service: String,
+    pub object_path: String,
+    pub items: Vec<TrayMenuItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrayMenuEvent {
+    Open(TrayContextMenu),
+    Close,
+    Error(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayCommand {
     Activate(String),
     SecondaryActivate(String),
     ContextMenu(String),
-    Scroll { key: String, delta: i32 },
+    MenuEvent {
+        key: String,
+        menu_path: String,
+        item_id: i32,
+    },
+    Scroll {
+        key: String,
+        delta: i32,
+    },
 }
 
 pub enum TrayEvent {
@@ -439,15 +475,204 @@ fn refresh_items(
     }
 }
 
+fn unwrap_variant<'a, 'v>(mut value: &'a Value<'v>) -> &'a Value<'v> {
+    while let Value::Value(inner) = value {
+        value = inner;
+    }
+    value
+}
+
+fn dict_prop<'a, 'v>(dict: &'a Dict<'_, 'v>, key: &str) -> Option<&'a Value<'v>> {
+    dict.iter().find_map(|(candidate, value)| {
+        matches!(unwrap_variant(candidate), Value::Str(name) if name.as_str() == key)
+            .then_some(value)
+    })
+}
+
+fn value_string(value: &Value<'_>) -> Option<String> {
+    match unwrap_variant(value) {
+        Value::Str(text) => Some(text.as_str().to_owned()),
+        _ => None,
+    }
+}
+
+fn value_bool(value: &Value<'_>) -> Option<bool> {
+    match unwrap_variant(value) {
+        Value::Bool(flag) => Some(*flag),
+        _ => None,
+    }
+}
+
+fn value_i32(value: &Value<'_>) -> Option<i32> {
+    match unwrap_variant(value) {
+        Value::I32(number) => Some(*number),
+        Value::U32(number) => i32::try_from(*number).ok(),
+        Value::I64(number) => i32::try_from(*number).ok(),
+        _ => None,
+    }
+}
+
+fn parse_menu_node(value: &Value<'_>) -> Option<TrayMenuItem> {
+    let Value::Structure(structure) = unwrap_variant(value) else {
+        return None;
+    };
+    let fields = structure.fields();
+    let id = value_i32(fields.first()?)?;
+    let props = match fields.get(1).map(unwrap_variant) {
+        Some(Value::Dict(dict)) => dict,
+        _ => return None,
+    };
+    let label = dict_prop(props, "label")
+        .and_then(value_string)
+        .unwrap_or_default();
+    let item_type = dict_prop(props, "type")
+        .and_then(value_string)
+        .filter(|kind| !kind.is_empty())
+        .unwrap_or_else(|| "standard".to_owned());
+    let enabled = dict_prop(props, "enabled")
+        .and_then(value_bool)
+        .unwrap_or(true);
+    let visible = dict_prop(props, "visible")
+        .and_then(value_bool)
+        .unwrap_or(true);
+    let toggle_type = dict_prop(props, "toggle-type")
+        .and_then(value_string)
+        .filter(|kind| !kind.is_empty());
+    let toggle_state = dict_prop(props, "toggle-state").and_then(value_i32);
+    let children = match fields.get(2).map(unwrap_variant) {
+        Some(Value::Array(children)) => children
+            .inner()
+            .iter()
+            .filter_map(parse_menu_node)
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    Some(TrayMenuItem {
+        id,
+        label,
+        item_type,
+        enabled,
+        visible,
+        toggle_type,
+        toggle_state,
+        children,
+    })
+}
+
+fn fetch_dbusmenu(
+    connection: &Connection,
+    registration: &TrayRegistration,
+) -> Result<Option<TrayContextMenu>, String> {
+    let item_proxy = BlockingProxy::new(
+        connection,
+        registration.service.as_str(),
+        registration.object_path.as_str(),
+        ITEM_INTERFACE,
+    )
+    .map_err(|error| format!("item proxy unavailable: {error}"))?;
+    let menu_path = item_proxy
+        .get_property::<OwnedObjectPath>("Menu")
+        .ok()
+        .map(|path| path.to_string())
+        .filter(|path| !path.is_empty() && path != "/");
+    let Some(menu_path) = menu_path else {
+        return Ok(None);
+    };
+    let menu_proxy = BlockingProxy::new(
+        connection,
+        registration.service.as_str(),
+        menu_path.as_str(),
+        DBUSMENU_INTERFACE,
+    )
+    .map_err(|error| format!("DBusMenu proxy unavailable: {error}"))?;
+    let _ = menu_proxy.call_method("AboutToShow", &(0i32,));
+    let reply = menu_proxy
+        .call_method(
+            "GetLayout",
+            &(
+                0i32,
+                -1i32,
+                vec![
+                    "label",
+                    "enabled",
+                    "visible",
+                    "type",
+                    "children-display",
+                    "toggle-type",
+                    "toggle-state",
+                ],
+            ),
+        )
+        .map_err(|error| format!("DBusMenu GetLayout failed: {error}"))?;
+    let body = reply.body();
+    let body_structure = body
+        .deserialize::<Structure<'_>>()
+        .map_err(|error| format!("DBusMenu GetLayout reply invalid: {error}"))?;
+    let body_fields = body_structure.fields();
+    let root_value = match body_fields {
+        [_, root] => unwrap_variant(root),
+        [only] => unwrap_variant(only),
+        _ => return Err("DBusMenu GetLayout reply structure invalid".to_owned()),
+    };
+    let Value::Structure(root_structure) = root_value else {
+        return Err("DBusMenu GetLayout root is not a structure".to_owned());
+    };
+    let fields = root_structure.fields();
+    let items = match fields.get(2).map(unwrap_variant) {
+        Some(Value::Array(children)) => children
+            .inner()
+            .iter()
+            .filter_map(parse_menu_node)
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    Ok(Some(TrayContextMenu {
+        key: registration.identifier.clone(),
+        service: registration.service.clone(),
+        object_path: menu_path.clone(),
+        items,
+    }))
+}
+
+fn dispatch_menu_event(
+    connection: &Connection,
+    registration: &TrayRegistration,
+    menu_path: &str,
+    item_id: i32,
+) {
+    let proxy = match BlockingProxy::new(
+        connection,
+        registration.service.as_str(),
+        menu_path,
+        DBUSMENU_INTERFACE,
+    ) {
+        Ok(proxy) => proxy,
+        Err(error) => {
+            warn!(service = %registration.service, %error, "DBusMenu proxy unavailable");
+            return;
+        }
+    };
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as u32)
+        .unwrap_or(0);
+    let result = proxy.call_method("Event", &(item_id, "clicked", Value::from(0i32), timestamp));
+    if let Err(error) = result {
+        warn!(item_id, %error, "DBusMenu Event failed");
+    }
+}
+
 fn dispatch_command(
     connection: &Connection,
     shared: &Arc<Mutex<Vec<TrayRegistration>>>,
     command: TrayCommand,
+    menu_tx: Option<&UnboundedSender<TrayMenuEvent>>,
 ) {
     let key = match &command {
         TrayCommand::Activate(key)
         | TrayCommand::SecondaryActivate(key)
         | TrayCommand::ContextMenu(key)
+        | TrayCommand::MenuEvent { key, .. }
         | TrayCommand::Scroll { key, .. } => key.clone(),
     };
     let registration = shared
@@ -460,6 +685,13 @@ fn dispatch_command(
         debug!(%key, "tray command for unknown item");
         return;
     };
+    if let TrayCommand::MenuEvent {
+        menu_path, item_id, ..
+    } = command
+    {
+        dispatch_menu_event(connection, &registration, &menu_path, item_id);
+        return;
+    }
     let proxy = match BlockingProxy::new(
         connection,
         registration.service.as_str(),
@@ -477,7 +709,43 @@ fn dispatch_command(
         TrayCommand::SecondaryActivate(_) => proxy
             .call_method("SecondaryActivate", &(0i32, 0i32))
             .map(|_| ()),
-        TrayCommand::ContextMenu(_) => proxy.call_method("ContextMenu", &(0i32, 0i32)).map(|_| ()),
+        TrayCommand::ContextMenu(_) => {
+            let result = proxy.call_method("ContextMenu", &(0i32, 0i32)).map(|_| ());
+            match result {
+                Ok(()) => {
+                    if let Some(menu_tx) = menu_tx {
+                        let _ = menu_tx.unbounded_send(TrayMenuEvent::Close);
+                    }
+                    return;
+                }
+                Err(error) => {
+                    debug!(%key, %error, "StatusNotifierItem ContextMenu unsupported; trying DBusMenu");
+                    match fetch_dbusmenu(connection, &registration) {
+                        Ok(Some(menu)) => {
+                            if let Some(menu_tx) = menu_tx {
+                                let _ = menu_tx.unbounded_send(TrayMenuEvent::Open(menu));
+                            }
+                        }
+                        Ok(None) => {
+                            if let Some(menu_tx) = menu_tx {
+                                let _ = menu_tx.unbounded_send(TrayMenuEvent::Error(format!(
+                                    "tray item {key} has no context menu"
+                                )));
+                            }
+                        }
+                        Err(menu_error) => {
+                            warn!(%key, error = %menu_error, "DBusMenu context menu failed");
+                            if let Some(menu_tx) = menu_tx {
+                                let _ = menu_tx.unbounded_send(TrayMenuEvent::Error(menu_error));
+                            }
+                            return;
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+        TrayCommand::MenuEvent { .. } => unreachable!(),
         TrayCommand::Scroll { delta, .. } => proxy
             .call_method("Scroll", &(delta, "vertical".to_owned()))
             .map(|_| ()),
@@ -634,6 +902,7 @@ fn spawn_worker(
     shared: Arc<Mutex<Vec<TrayRegistration>>>,
     events: Receiver,
     ui: UnboundedSender<Vec<TrayItem>>,
+    menu_tx: Option<UnboundedSender<TrayMenuEvent>>,
 ) {
     let _ = thread::Builder::new()
         .name("foxycat-shell-tray".to_owned())
@@ -673,7 +942,7 @@ fn spawn_worker(
                         }
                     }
                     TrayEvent::Command(command) => {
-                        dispatch_command(&connection, &shared, command);
+                        dispatch_command(&connection, &shared, command, menu_tx.as_ref());
                     }
                 }
             }
@@ -686,7 +955,18 @@ type Receiver = mpsc::Receiver<TrayEvent>;
 /// bus. Returns a command handle and a snapshot receiver for the UI. D-Bus
 /// failures are logged and leave the shell usable without tray icons.
 pub fn spawn_tray_service() -> (TrayHandle, UnboundedReceiver<Vec<TrayItem>>) {
-    spawn_tray_service_at(None)
+    let (handle, items, _menu) = spawn_tray_service_with_menu();
+    (handle, items)
+}
+
+/// Starts the tray service and also returns the DBusMenu context-menu event
+/// channel used by the shell UI for FR-SHELL-030 fallback menus.
+pub fn spawn_tray_service_with_menu() -> (
+    TrayHandle,
+    UnboundedReceiver<Vec<TrayItem>>,
+    UnboundedReceiver<TrayMenuEvent>,
+) {
+    spawn_tray_service_with_menu_at(None)
 }
 
 /// Starts the watcher and tray worker against an explicit D-Bus address (used
@@ -694,15 +974,29 @@ pub fn spawn_tray_service() -> (TrayHandle, UnboundedReceiver<Vec<TrayItem>>) {
 pub fn spawn_tray_service_at(
     address: Option<String>,
 ) -> (TrayHandle, UnboundedReceiver<Vec<TrayItem>>) {
+    let (handle, items, _menu) = spawn_tray_service_with_menu_at(address);
+    (handle, items)
+}
+
+/// Starts the watcher and tray worker against an explicit D-Bus address and
+/// exposes the DBusMenu context-menu event channel.
+pub fn spawn_tray_service_with_menu_at(
+    address: Option<String>,
+) -> (
+    TrayHandle,
+    UnboundedReceiver<Vec<TrayItem>>,
+    UnboundedReceiver<TrayMenuEvent>,
+) {
     let shared = Arc::new(Mutex::new(Vec::new()));
     let (event_tx, event_rx) = mpsc::channel();
     let (ui_tx, ui_rx) = futures::channel::mpsc::unbounded();
+    let (menu_tx, menu_rx) = futures::channel::mpsc::unbounded();
     spawn_watcher_thread(address.clone(), shared.clone(), event_tx.clone());
     spawn_item_signal_thread(address.clone(), event_tx.clone());
     spawn_owner_signal_thread(address.clone(), event_tx.clone());
     spawn_refresh_timer(event_tx.clone());
-    spawn_worker(address, shared, event_rx, ui_tx);
-    (TrayHandle { events: event_tx }, ui_rx)
+    spawn_worker(address, shared, event_rx, ui_tx, Some(menu_tx));
+    (TrayHandle { events: event_tx }, ui_rx, menu_rx)
 }
 
 #[cfg(test)]
