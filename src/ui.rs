@@ -95,6 +95,9 @@ const DOCK_HEIGHT: f32 = 80.0;
 const DOCK_REVEAL_STRIP: f32 = 4.0;
 const DOCK_ICON_SIZE: f32 = 40.0;
 const DOCK_PADDING: f32 = 14.0;
+const DOCK_RUNNING_DOT_SIZE: f32 = 4.0;
+const DOCK_RUNNING_INDICATOR_HEIGHT: f32 = 4.0;
+const DOCK_RUNNING_DOTS_MAX: usize = 4;
 const DOCK_SLIDE_FRAMES: usize = 10;
 const DOCK_SLIDE_INTERVAL: Duration = Duration::from_millis(16);
 const DOCK_HIDE_DELAY: Duration = Duration::from_millis(300);
@@ -225,6 +228,11 @@ enum DockDisplayKind {
 struct DockDisplayEntry {
     kind: DockDisplayKind,
     focused: bool,
+    open_windows: usize,
+}
+
+fn dock_running_indicator_dots(entry: &DockDisplayEntry) -> usize {
+    entry.open_windows.min(DOCK_RUNNING_DOTS_MAX)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1115,6 +1123,20 @@ fn dock_entry_style(
             color: Color::TRANSPARENT,
             width: 0.0,
             radius: tokens.radii.medium.into(),
+        },
+        ..Default::default()
+    }
+}
+
+fn dock_running_dot_style(tokens: &FoxyTheme) -> iced::widget::container::Style {
+    iced::widget::container::Style {
+        background: Some(Background::Color(style::to_iced_color(
+            tokens.colors.primary,
+        ))),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: tokens.radii.pill.into(),
         },
         ..Default::default()
     }
@@ -2650,23 +2672,28 @@ impl ShellApp {
         }
     }
 
+    fn dock_entry_matches_app_id(&self, kind: &DockEntryKind, app_id: &str) -> bool {
+        let app_id = app_id.trim();
+        if app_id.is_empty() {
+            return false;
+        }
+        match kind {
+            DockEntryKind::Terminal => app_id.eq_ignore_ascii_case(DOCK_TERMINAL_ID),
+            DockEntryKind::Files => app_id.eq_ignore_ascii_case(DOCK_FILES_ID),
+            DockEntryKind::Settings => app_id.eq_ignore_ascii_case(SETTINGS_APP_ID),
+            DockEntryKind::Application(index) => self
+                .applications
+                .get(*index)
+                .is_some_and(|app| Self::app_matches_id(app, app_id)),
+        }
+    }
+
     fn static_dock_entry_focused(
         &self,
         kind: &DockEntryKind,
         focused_app_id: Option<&str>,
     ) -> bool {
-        let Some(focused) = focused_app_id else {
-            return false;
-        };
-        match kind {
-            DockEntryKind::Terminal => focused.eq_ignore_ascii_case("foxycat-terminal"),
-            DockEntryKind::Files => focused.eq_ignore_ascii_case("foxycat-files"),
-            DockEntryKind::Settings => focused.eq_ignore_ascii_case(SETTINGS_APP_ID),
-            DockEntryKind::Application(index) => self
-                .applications
-                .get(*index)
-                .is_some_and(|app| Self::app_matches_id(app, focused)),
-        }
+        focused_app_id.is_some_and(|focused| self.dock_entry_matches_app_id(kind, focused))
     }
 
     fn dock_display_entries(&self) -> Vec<DockDisplayEntry> {
@@ -2686,6 +2713,12 @@ impl ShellApp {
             entries.push(DockDisplayEntry {
                 kind: display_kind,
                 focused: self.static_dock_entry_focused(kind, focused_app_id.as_deref()),
+                open_windows: self
+                    .wm_state
+                    .toplevels
+                    .values()
+                    .filter(|toplevel| self.dock_entry_matches_app_id(kind, &toplevel.app_id))
+                    .count(),
             });
         }
         struct RunningGroup {
@@ -2701,22 +2734,11 @@ impl ShellApp {
                 continue;
             }
             let normalized = raw_app_id.to_ascii_lowercase();
-            if matches!(
-                normalized.as_str(),
-                "foxycat-terminal" | "foxycat-files" | "foxycat-settings"
-            ) {
-                continue;
-            }
-            if self.dock_entries.iter().any(|kind| {
-                matches!(
-                    kind,
-                    DockEntryKind::Application(index)
-                        if self
-                            .applications
-                            .get(*index)
-                            .is_some_and(|app| Self::app_matches_id(app, raw_app_id))
-                )
-            }) {
+            if self
+                .dock_entries
+                .iter()
+                .any(|kind| self.dock_entry_matches_app_id(kind, raw_app_id))
+            {
                 continue;
             }
             let app_index = self
@@ -2764,6 +2786,7 @@ impl ShellApp {
                     app_index: group.app_index,
                 },
                 focused,
+                open_windows: group.toplevels.len(),
             });
         }
         if !self.dock_runtime_order.is_empty() {
@@ -5362,10 +5385,40 @@ impl ShellApp {
                 .dock
                 .drag
                 .is_some_and(|drag| drag.dragging && drag.target == index && drag.source != index);
-            let entry_box = container(icon)
-                .width(Length::Fixed(DOCK_ICON_SIZE))
-                .height(Length::Fixed(DOCK_ICON_SIZE));
-            let styled_entry = container(entry_box)
+            let dot_count = dock_running_indicator_dots(entry);
+            let indicator: Element<'_, Message> = if dot_count == 0 {
+                Space::new()
+                    .width(Length::Fixed(DOCK_ICON_SIZE))
+                    .height(Length::Fixed(DOCK_RUNNING_INDICATOR_HEIGHT))
+                    .into()
+            } else {
+                let mut dots: Vec<Element<'_, Message>> = Vec::with_capacity(dot_count);
+                for _ in 0..dot_count {
+                    let dot_tokens = tokens.clone();
+                    dots.push(
+                        container(
+                            Space::new()
+                                .width(Length::Fixed(DOCK_RUNNING_DOT_SIZE))
+                                .height(Length::Fixed(DOCK_RUNNING_DOT_SIZE)),
+                        )
+                        .width(Length::Fixed(DOCK_RUNNING_DOT_SIZE))
+                        .height(Length::Fixed(DOCK_RUNNING_DOT_SIZE))
+                        .style(move |_| dock_running_dot_style(&dot_tokens))
+                        .into(),
+                    );
+                }
+                container(row(dots).spacing(spacing.xs).align_y(Alignment::Center))
+                    .width(Length::Fixed(DOCK_ICON_SIZE))
+                    .height(Length::Fixed(DOCK_RUNNING_INDICATOR_HEIGHT))
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill)
+                    .into()
+            };
+            let entry_content = column![icon, indicator]
+                .spacing(spacing.small)
+                .align_x(Alignment::Center)
+                .width(Length::Fixed(DOCK_ICON_SIZE));
+            let styled_entry = container(entry_content)
                 .padding([spacing.small + spacing.xs, spacing.small + spacing.xs])
                 .style(move |_| {
                     dock_entry_style(&style_tokens, focused, hovered, drag_target, dragging)
@@ -8710,6 +8763,14 @@ mod tests {
         let entries = app.dock_display_entries();
         assert_eq!(entries.len(), 5);
         assert!(matches!(entries[0].kind, DockDisplayKind::Terminal));
+        assert_eq!(entries[0].open_windows, 1);
+        assert_eq!(dock_running_indicator_dots(&entries[0]), 1);
+        assert_eq!(entries[1].open_windows, 0);
+        assert_eq!(entries[2].open_windows, 0);
+        assert_eq!(dock_running_indicator_dots(&entries[1]), 0);
+        assert_eq!(entries[3].open_windows, 1);
+        assert_eq!(entries[4].open_windows, 2);
+        assert_eq!(dock_running_indicator_dots(&entries[4]), 2);
         assert!(matches!(
             entries[3].kind,
             DockDisplayKind::Running {
@@ -8744,7 +8805,13 @@ mod tests {
         app.wm_state.toplevels.remove(&22);
         app.wm_state.toplevels.remove(&23);
         app.wm_state.focused_toplevel = Some(20);
-        assert_eq!(app.dock_display_entries().len(), 4);
+        let entries = app.dock_display_entries();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].open_windows, 1);
+        assert_eq!(entries[1].open_windows, 0);
+        assert_eq!(entries[2].open_windows, 0);
+        assert_eq!(entries[3].open_windows, 1);
+        assert_eq!(dock_running_indicator_dots(&entries[3]), 1);
 
         let action: ExWlShellCustomActionWithId = Message::DockLayout {
             window: window::Id::unique(),
@@ -9277,6 +9344,153 @@ mod tests {
             app.dock_entries
                 .iter()
                 .any(|kind| matches!(kind, DockEntryKind::Application(2)))
+        );
+        let entries = app.dock_display_entries();
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| matches!(entry.kind, DockDisplayKind::Running { .. }))
+                .count(),
+            0,
+            "pinned entry replaces the separate running entry"
+        );
+        let pinned = entries
+            .iter()
+            .find(|entry| matches!(entry.kind, DockDisplayKind::Application(2)))
+            .expect("pinned Discord entry");
+        assert_eq!(pinned.open_windows, 1);
+        assert_eq!(dock_running_indicator_dots(pinned), 1);
+    }
+
+    /// REQ: FR-SHELL-029 — running-window dot counts cover built-in, pinned,
+    /// and running entries, cap at four dots, update live as windows open and
+    /// close, and do not alter dock width or fixed icon geometry.
+    #[test]
+    fn dock_running_indicators_count_windows_and_clear_when_closed() {
+        let mut app = test_app();
+        app.config.dock.pinned = vec!["app-a".to_owned()];
+        app.dock_entries = resolve_dock_entries(&app.config, &app.applications);
+        app.outputs.insert(1, output_snapshot(1, "DP-1", (0, 0)));
+        let _ = app.reconcile_windows();
+        app.wm_state = primary_snapshot_with_toplevels(vec![ToplevelInfo {
+            id: 20,
+            app_id: "app-b".to_owned(),
+            title: "Beta".to_owned(),
+            workspace_id: None,
+        }]);
+        let width_with_one_window = app.dock_width(1280);
+        let entries = app.dock_display_entries();
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries[0].open_windows, 0);
+        assert_eq!(entries[1].open_windows, 0);
+        assert_eq!(entries[2].open_windows, 0);
+        assert_eq!(entries[3].open_windows, 0);
+        assert_eq!(entries[4].open_windows, 1);
+        assert_eq!(dock_running_indicator_dots(&entries[4]), 1);
+
+        app.wm_state = primary_snapshot_with_toplevels(vec![
+            ToplevelInfo {
+                id: 1,
+                app_id: "foxycat-terminal".to_owned(),
+                title: "Terminal 1".to_owned(),
+                workspace_id: None,
+            },
+            ToplevelInfo {
+                id: 2,
+                app_id: "FoxyCat-Terminal".to_owned(),
+                title: "Terminal 2".to_owned(),
+                workspace_id: None,
+            },
+            ToplevelInfo {
+                id: 10,
+                app_id: "app-a".to_owned(),
+                title: "Alpha 1".to_owned(),
+                workspace_id: None,
+            },
+            ToplevelInfo {
+                id: 11,
+                app_id: "app-a".to_owned(),
+                title: "Alpha 2".to_owned(),
+                workspace_id: None,
+            },
+            ToplevelInfo {
+                id: 12,
+                app_id: "app-a".to_owned(),
+                title: "Alpha 3".to_owned(),
+                workspace_id: None,
+            },
+            ToplevelInfo {
+                id: 20,
+                app_id: "app-b".to_owned(),
+                title: "Beta 1".to_owned(),
+                workspace_id: None,
+            },
+            ToplevelInfo {
+                id: 21,
+                app_id: "app-b".to_owned(),
+                title: "Beta 2".to_owned(),
+                workspace_id: None,
+            },
+            ToplevelInfo {
+                id: 22,
+                app_id: "app-b".to_owned(),
+                title: "Beta 3".to_owned(),
+                workspace_id: None,
+            },
+            ToplevelInfo {
+                id: 23,
+                app_id: "app-b".to_owned(),
+                title: "Beta 4".to_owned(),
+                workspace_id: None,
+            },
+            ToplevelInfo {
+                id: 24,
+                app_id: "app-b".to_owned(),
+                title: "Beta 5".to_owned(),
+                workspace_id: None,
+            },
+        ]);
+        let entries = app.dock_display_entries();
+        assert_eq!(entries.len(), 5, "entry count and width stay unchanged");
+        assert_eq!(
+            app.dock_width(1280),
+            width_with_one_window,
+            "dot counts must not resize the dock or icons"
+        );
+        assert!(matches!(entries[0].kind, DockDisplayKind::Terminal));
+        assert_eq!(entries[0].open_windows, 2);
+        assert_eq!(dock_running_indicator_dots(&entries[0]), 2);
+        assert!(matches!(entries[3].kind, DockDisplayKind::Application(0)));
+        assert_eq!(entries[3].open_windows, 3);
+        assert_eq!(dock_running_indicator_dots(&entries[3]), 3);
+        assert!(matches!(
+            entries[4].kind,
+            DockDisplayKind::Running { ref key, .. } if key == "app-b"
+        ));
+        assert_eq!(entries[4].open_windows, 5);
+        assert_eq!(dock_running_indicator_dots(&entries[4]), 4);
+        assert_eq!(app.dock_item_extent(), 52.0);
+
+        let dock_window = app
+            .windows
+            .iter()
+            .find_map(|(window, role)| {
+                matches!(role, WindowRole::Dock { output_id: 1 }).then_some(*window)
+            })
+            .expect("dock window");
+        let _ = app.view(dock_window);
+
+        app.wm_state = primary_snapshot_with_toplevels(Vec::new());
+        let entries = app.dock_display_entries();
+        assert_eq!(entries.len(), 4, "running-only entry disappears");
+        assert!(
+            entries.iter().all(|entry| entry.open_windows == 0),
+            "closed entries render no running dots"
+        );
+        assert!(
+            entries
+                .iter()
+                .all(|entry| dock_running_indicator_dots(entry) == 0)
         );
     }
 
