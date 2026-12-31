@@ -74,15 +74,16 @@ use crate::settings::{
 use crate::wm_ipc::{ShellState, WmIpcCommand, WmIpcEvent, spawn_wm_client_from_env};
 
 const MAX_TITLE_CHARS: usize = 48;
-const PANEL_MIN_THICKNESS: f32 = 40.0;
+const PANEL_MIN_THICKNESS: f32 = 34.0;
 const TOAST_HEIGHT: f32 = 88.0;
 const NOTIFICATION_WIDTH: u32 = 380;
 const SESSION_MENU_WIDTH: u32 = 300;
-const SESSION_MENU_HEIGHT: u32 = 360;
+const SESSION_MENU_HEIGHT: u32 = 260;
 pub const SETTINGS_APP_ID: &str = "foxycat-settings";
-const SETTINGS_WIDTH: u32 = 760;
-const SETTINGS_HEIGHT: u32 = 560;
-const SETTINGS_LABEL_WIDTH: f32 = 260.0;
+const SETTINGS_WIDTH: u32 = 880;
+const SETTINGS_HEIGHT: u32 = 540;
+const SETTINGS_SIDEBAR_WIDTH: f32 = 210.0;
+const SETTINGS_LABEL_WIDTH: f32 = 190.0;
 const DOCK_HEIGHT: f32 = 80.0;
 const DOCK_REVEAL_STRIP: f32 = 4.0;
 const DOCK_ICON_SIZE: f32 = 40.0;
@@ -96,7 +97,7 @@ const QUICK_PANEL_HEIGHT_WIFI: u32 = 560;
 const QUICK_PANEL_HEIGHT_BLUETOOTH: u32 = 560;
 const QUICK_PANEL_HEIGHT_VOLUME: u32 = 250;
 const DESKTOP_ICON_SIZE: f32 = 48.0;
-const DESKTOP_CELL_WIDTH: f32 = 96.0;
+const DESKTOP_CELL_WIDTH: f32 = 104.0;
 const DESKTOP_DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 type ReloadSignal = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
@@ -136,6 +137,10 @@ impl OutputSnapshot {
 
     fn width(&self) -> u32 {
         self.logical_size.0.max(1) as u32
+    }
+
+    fn height(&self) -> u32 {
+        self.logical_size.1.max(1) as u32
     }
 }
 
@@ -291,12 +296,21 @@ enum ShellKey {
     FocusPrevious,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SettingsSection {
+    #[default]
+    Shell,
+    Input,
+    About,
+}
+
 #[derive(Debug, Clone, Default)]
 struct SettingsWindowState {
     form: SettingsForm,
     errors: SettingsErrors,
     save_error: Option<String>,
     wm_reload_error: Option<String>,
+    section: SettingsSection,
 }
 
 #[derive(Debug, Clone)]
@@ -360,6 +374,7 @@ enum Message {
     },
     SettingsSave,
     SettingsCancel,
+    SettingsSectionSelected(SettingsSection),
     DesktopIcons(Vec<DesktopIcon>),
     DesktopIconClicked(usize),
     DockEntryActivated(usize),
@@ -679,23 +694,113 @@ pub fn default_background_rgba(width: u32, height: u32, tokens: &FoxyTheme) -> V
     pixels
 }
 
-fn load_background(config: &ShellConfig, tokens: &FoxyTheme) -> image_widget::Handle {
-    if let Some(path) = &config.background.image {
-        if path.is_absolute() && image::image_dimensions(path).is_ok() {
-            return image_widget::Handle::from_path(path);
+#[derive(Clone)]
+struct BackgroundData {
+    handle: image_widget::Handle,
+    width: u32,
+    height: u32,
+    rgba: Arc<Vec<u8>>,
+}
+
+impl BackgroundData {
+    fn load(config: &ShellConfig, tokens: &FoxyTheme) -> Self {
+        if let Some(path) = &config.background.image {
+            if path.is_absolute()
+                && image::image_dimensions(path).is_ok()
+                && let Ok(decoded) = image::open(path)
+            {
+                let rgba = decoded.to_rgba8();
+                let (width, height) = rgba.dimensions();
+                return Self {
+                    handle: image_widget::Handle::from_path(path),
+                    width,
+                    height,
+                    rgba: Arc::new(rgba.into_raw()),
+                };
+            }
+            warn!(
+                path = %path.display(),
+                "configured background image is unusable; using the default FoxyCat background"
+            );
         }
-        warn!(
-            path = %path.display(),
-            "configured background image is unusable; using the default FoxyCat background"
-        );
+        let width = 1280;
+        let height = 720;
+        let rgba = Arc::new(default_background_rgba(width, height, tokens));
+        let handle = image_widget::Handle::from_rgba(width, height, (*rgba).clone());
+        Self {
+            handle,
+            width,
+            height,
+            rgba,
+        }
     }
-    let width = 1280;
-    let height = 720;
-    image_widget::Handle::from_rgba(
-        width,
-        height,
-        default_background_rgba(width, height, tokens),
-    )
+
+    /// Samples the cover-cropped background at an output logical pixel.
+    fn sample(&self, output_x: f32, output_y: f32, out_w: u32, out_h: u32) -> [u8; 4] {
+        let iw = self.width.max(1) as f32;
+        let ih = self.height.max(1) as f32;
+        let ow = out_w.max(1) as f32;
+        let oh = out_h.max(1) as f32;
+        let px = (output_x + 0.5).clamp(0.0, ow) - 0.5;
+        let py = (output_y + 0.5).clamp(0.0, oh) - 0.5;
+        let scale = (ow / iw).max(oh / ih);
+        let displayed_w = iw * scale;
+        let displayed_h = ih * scale;
+        let origin_x = (ow - displayed_w) * 0.5;
+        let origin_y = (oh - displayed_h) * 0.5;
+        let sx = ((px - origin_x) / scale).clamp(0.0, iw - 1.0);
+        let sy = ((py - origin_y) / scale).clamp(0.0, ih - 1.0);
+        let x0 = sx.floor() as u32;
+        let y0 = sy.floor() as u32;
+        let x1 = (x0 + 1).min(self.width.saturating_sub(1));
+        let y1 = (y0 + 1).min(self.height.saturating_sub(1));
+        let fx = sx - x0 as f32;
+        let fy = sy - y0 as f32;
+        let pixel = |x: u32, y: u32| -> [f32; 4] {
+            let index = ((y * self.width + x) * 4) as usize;
+            [
+                f32::from(self.rgba[index]),
+                f32::from(self.rgba[index + 1]),
+                f32::from(self.rgba[index + 2]),
+                f32::from(self.rgba[index + 3]),
+            ]
+        };
+        let p00 = pixel(x0, y0);
+        let p10 = pixel(x1, y0);
+        let p01 = pixel(x0, y1);
+        let p11 = pixel(x1, y1);
+        let mut out = [0u8; 4];
+        for channel in 0..4 {
+            let top = p00[channel] * (1.0 - fx) + p10[channel] * fx;
+            let bottom = p01[channel] * (1.0 - fx) + p11[channel] * fx;
+            out[channel] = (top * (1.0 - fy) + bottom * fy).round().clamp(0.0, 255.0) as u8;
+        }
+        out
+    }
+
+    /// Builds an opaque backdrop crop matching the desktop behind a
+    /// layer-shell overlay surface (Dock/popovers) for opaque XRGB8888 paths.
+    fn backdrop_crop(
+        &self,
+        out_w: u32,
+        out_h: u32,
+        left: i32,
+        top: i32,
+        width: u32,
+        height: u32,
+    ) -> image_widget::Handle {
+        let mut pixels = vec![0u8; (width * height * 4) as usize];
+        for y in 0..height {
+            let output_y = (top + y as i32).clamp(0, out_h.saturating_sub(1) as i32);
+            for x in 0..width {
+                let output_x = (left + x as i32).clamp(0, out_w.saturating_sub(1) as i32);
+                let sample = self.sample(output_x as f32, output_y as f32, out_w, out_h);
+                let index = ((y * width + x) * 4) as usize;
+                pixels[index..index + 4].copy_from_slice(&sample);
+            }
+        }
+        image_widget::Handle::from_rgba(width, height, pixels)
+    }
 }
 
 /// Panel thickness in logical pixels (BreezeDark-style 40px panel). Anchored
@@ -709,15 +814,13 @@ pub fn panel_height(tokens: &FoxyTheme) -> u32 {
     thickness.ceil() as u32
 }
 
-/// Full-width flush panel surface: borderless, slightly translucent dark
-/// surface like Plasma's non-floating BreezeDark panel. Square edges keep the
-/// bar attached to the screen edge.
+/// Full-width compact menu-bar-style panel surface: borderless dark surface
+/// flush to the configured screen edge. Square edges keep the bar attached.
 fn panel_background(tokens: &FoxyTheme) -> iced::widget::container::Style {
-    let surface = tokens.colors.surface;
-    let background = TokenColor::new(surface.r, surface.g, surface.b, 0xF2);
+    let surface = style::mix(tokens.colors.surface, tokens.colors.background, 0.12);
     iced::widget::container::Style {
         text_color: Some(style::to_iced_color(tokens.colors.text)),
-        background: Some(Background::Color(style::to_iced_color(background))),
+        background: Some(Background::Color(style::to_iced_color(surface))),
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
@@ -727,9 +830,113 @@ fn panel_background(tokens: &FoxyTheme) -> iced::widget::container::Style {
     }
 }
 
-/// Flat Breeze-style panel control: transparent at rest, subtle hover/pressed
-/// fill, and a restrained secondary-blue tint for active workspace/launcher
-/// states. No outlines.
+/// Rounded Dock panel drawn over a compositor-safe backdrop crop inside the
+/// dock's opaque layer-shell surface.
+fn rounded_panel_style(tokens: &FoxyTheme) -> iced::widget::container::Style {
+    let fill = style::mix(tokens.colors.surface, tokens.colors.background, 0.12);
+    let border = style::mix(tokens.colors.surface, tokens.colors.border, 0.36);
+    iced::widget::container::Style {
+        text_color: Some(style::to_iced_color(tokens.colors.text)),
+        background: Some(Background::Color(style::to_iced_color(fill))),
+        border: Border {
+            color: style::to_iced_color(border),
+            width: 1.0,
+            radius: tokens.radii.large.into(),
+        },
+        ..Default::default()
+    }
+}
+
+fn segmented_control_style(tokens: &FoxyTheme) -> iced::widget::container::Style {
+    let fill = style::mix(tokens.colors.surface, tokens.colors.background, 0.38);
+    let border = style::mix(tokens.colors.surface, tokens.colors.border, 0.30);
+    iced::widget::container::Style {
+        text_color: Some(style::to_iced_color(tokens.colors.text)),
+        background: Some(Background::Color(style::to_iced_color(fill))),
+        border: Border {
+            color: style::to_iced_color(border),
+            width: 1.0,
+            radius: tokens.radii.medium.into(),
+        },
+        ..Default::default()
+    }
+}
+
+fn grouped_list_style(tokens: &FoxyTheme) -> iced::widget::container::Style {
+    let fill = style::mix(tokens.colors.surface, tokens.colors.background, 0.28);
+    iced::widget::container::Style {
+        text_color: Some(style::to_iced_color(tokens.colors.text)),
+        background: Some(Background::Color(style::to_iced_color(fill))),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: tokens.radii.medium.into(),
+        },
+        ..Default::default()
+    }
+}
+
+fn settings_sidebar_style(tokens: &FoxyTheme) -> iced::widget::container::Style {
+    let fill = style::mix(tokens.colors.surface, tokens.colors.background, 0.30);
+    iced::widget::container::Style {
+        text_color: Some(style::to_iced_color(tokens.colors.text)),
+        background: Some(Background::Color(style::to_iced_color(fill))),
+        ..Default::default()
+    }
+}
+
+fn settings_nav_button_style(
+    tokens: &FoxyTheme,
+    selected: bool,
+    status: button::Status,
+) -> button::Style {
+    let colors = &tokens.colors;
+    let base = colors.surface;
+    let ink = colors.text;
+    let (background, text_color) = match (selected, status) {
+        (true, button::Status::Active) => (Some(style::mix(base, colors.secondary, 0.36)), ink),
+        (true, button::Status::Hovered) => (Some(style::mix(base, colors.secondary, 0.44)), ink),
+        (true, button::Status::Pressed) => (Some(style::mix(base, colors.secondary, 0.52)), ink),
+        (true, button::Status::Disabled) => (None, colors.text_muted),
+        (false, button::Status::Active) => (None, ink),
+        (false, button::Status::Hovered) => (Some(style::mix(base, ink, 0.09)), ink),
+        (false, button::Status::Pressed) => (Some(style::mix(base, ink, 0.15)), ink),
+        (false, button::Status::Disabled) => (None, colors.text_muted),
+    };
+    button::Style {
+        background: background.map(|color| Background::Color(style::to_iced_color(color))),
+        text_color: style::to_iced_color(text_color),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: tokens.radii.medium.into(),
+        },
+        ..Default::default()
+    }
+}
+
+fn notification_toast_style(tokens: &FoxyTheme, status: button::Status) -> button::Style {
+    let colors = &tokens.colors;
+    let background = match status {
+        button::Status::Active => style::mix(colors.surface, colors.background, 0.08),
+        button::Status::Hovered => style::mix(colors.surface, colors.text, 0.08),
+        button::Status::Pressed => style::mix(colors.surface, colors.text, 0.14),
+        button::Status::Disabled => style::mix(colors.surface, colors.background, 0.30),
+    };
+    button::Style {
+        background: Some(Background::Color(style::to_iced_color(background))),
+        text_color: style::to_iced_color(colors.text),
+        border: Border {
+            color: Color::TRANSPARENT,
+            width: 0.0,
+            radius: 0.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
+/// Compact panel control: transparent at rest, subtle hover/pressed fill, and
+/// a restrained secondary-blue tint for active workspace/launcher states.
 fn panel_button_style(tokens: &FoxyTheme, active: bool, status: button::Status) -> button::Style {
     let colors = &tokens.colors;
     let base = colors.surface;
@@ -781,7 +988,7 @@ fn panel_button_style(tokens: &FoxyTheme, active: bool, status: button::Status) 
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
-            radius: tokens.radii.small.into(),
+            radius: tokens.radii.medium.into(),
         },
         ..Default::default()
     }
@@ -816,7 +1023,7 @@ fn desktop_icon_style(tokens: &FoxyTheme, selected: bool, status: button::Status
         border: Border {
             color: Color::TRANSPARENT,
             width: 0.0,
-            radius: tokens.radii.small.into(),
+            radius: tokens.radii.medium.into(),
         },
         ..Default::default()
     }
@@ -848,8 +1055,8 @@ fn volume_slider_style(
             },
         },
         handle: SliderHandle {
-            shape: SliderHandleShape::Circle { radius: 7.0 },
-            background: Background::Color(style::to_iced_color(accent)),
+            shape: SliderHandleShape::Circle { radius: 8.0 },
+            background: Background::Color(style::to_iced_color(colors.text)),
             border_width: 0.0,
             border_color: Color::TRANSPARENT,
         },
@@ -909,7 +1116,7 @@ fn notification_overlay_settings(
         height,
         KeyboardInteractivity::None,
     );
-    let stack_offset = (index as f32 * (TOAST_HEIGHT + tokens.spacing.small)).ceil() as i32;
+    let stack_offset = (index as f32 * (TOAST_HEIGHT + tokens.spacing.medium)).ceil() as i32;
     if let Some(margin) = &mut settings.margin {
         if panel_bottom {
             margin.bottom += stack_offset;
@@ -932,7 +1139,7 @@ fn corner_overlay_settings(
     // Layer-shell surfaces without an exclusive zone are placed inside the
     // output's non-exclusive zone (already below/above the panel), so only a
     // small gap is needed here rather than adding the panel height again.
-    let offset = tokens.spacing.small.ceil() as i32;
+    let offset = tokens.spacing.medium.ceil() as i32;
     let anchor = if panel_bottom {
         Anchor::Bottom | Anchor::Right
     } else {
@@ -984,19 +1191,28 @@ fn session_menu_button<'a>(
     components::icon_menu_row(tokens, icon_handle, 18.0, label, None, selected, message).into()
 }
 
+fn menu_separator<'a>(tokens: &'a FoxyTheme) -> Element<'a, Message> {
+    let tokens = tokens.clone();
+    container(Space::new().width(Length::Fill).height(Length::Fill))
+        .width(Length::Fill)
+        .height(Length::Fixed(1.0))
+        .style(move |_| iced::widget::container::Style {
+            background: Some(Background::Color(style::to_iced_color(style::mix(
+                tokens.colors.surface,
+                tokens.colors.border,
+                0.32,
+            )))),
+            ..Default::default()
+        })
+        .into()
+}
+
 fn info_banner<'a>(
     tokens: &'a FoxyTheme,
     message: String,
     color: TokenColor,
 ) -> Element<'a, Message> {
     components::banner(tokens, message, color).into()
-}
-
-fn settings_section_heading<'a>(
-    tokens: &'a FoxyTheme,
-    label: &'static str,
-) -> Element<'a, Message> {
-    components::section_heading(tokens, label)
 }
 
 fn settings_error_text<'a>(tokens: &FoxyTheme, message: String) -> Element<'a, Message> {
@@ -1171,7 +1387,7 @@ struct ShellApp {
     lock: LockState,
     lock_input_id: iced::widget::Id,
     env_session_id: Option<String>,
-    background: image_widget::Handle,
+    background: BackgroundData,
     panel_height: u32,
     outputs: BTreeMap<u32, OutputSnapshot>,
     windows: HashMap<window::Id, WindowRole>,
@@ -1607,6 +1823,12 @@ impl ShellApp {
             }
             Message::SettingsSave => self.save_settings(),
             Message::SettingsCancel => self.close_settings_window(),
+            Message::SettingsSectionSelected(section) => {
+                if self.settings_window.is_some() {
+                    self.settings.section = section;
+                }
+                Task::none()
+            }
             Message::DesktopIcons(icons) => self.update_desktop_icons(icons),
             Message::DesktopIconClicked(index) => self.click_desktop_icon(index),
             Message::DockEntryActivated(index) => self.activate_dock_entry(index),
@@ -2121,7 +2343,7 @@ impl ShellApp {
 
     fn dock_width(&self, output_width: u32) -> u32 {
         let count = self.dock_entries.len().max(1) as f32;
-        let spacing = self.tokens.spacing.xs * (count - 1.0);
+        let spacing = self.tokens.spacing.medium * (count - 1.0);
         let needed = DOCK_PADDING * 2.0 + DOCK_ITEM_WIDTH * count + spacing;
         let maximum = output_width.saturating_sub(24).max(120) as f32;
         needed.ceil().clamp(160.0, maximum) as u32
@@ -2287,6 +2509,7 @@ impl ShellApp {
             errors: SettingsErrors::default(),
             save_error: None,
             wm_reload_error: None,
+            section: SettingsSection::Shell,
         };
         let id = window::Id::unique();
         self.settings_window = Some(id);
@@ -2375,7 +2598,7 @@ impl ShellApp {
             );
         }
         self.config = loaded.config;
-        self.background = load_background(&self.config, &self.tokens);
+        self.background = BackgroundData::load(&self.config, &self.tokens);
         self.panel_height = panel_height(&self.tokens);
         self.dock_entries = resolve_dock_entries(&self.config, &self.applications);
         self.reset_dock_hidden();
@@ -3084,173 +3307,313 @@ impl ShellApp {
 
     fn settings_view(&self) -> Element<'_, Message> {
         let tokens = &self.tokens;
+        let spacing = &tokens.spacing;
+
+        let sidebar = self.settings_sidebar_view();
+        let divider_tokens = tokens.clone();
+        let divider = container(Space::new().width(Length::Fill).height(Length::Fill))
+            .width(Length::Fixed(1.0))
+            .height(Length::Fill)
+            .style(move |_| iced::widget::container::Style {
+                background: Some(Background::Color(style::to_iced_color(style::mix(
+                    divider_tokens.colors.surface,
+                    divider_tokens.colors.border,
+                    0.30,
+                )))),
+                ..Default::default()
+            });
+        let pane_tokens = tokens.clone();
+        let pane = container(self.settings_pane_view())
+            .padding([spacing.xl, spacing.xl + spacing.medium])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_| style::background(&pane_tokens));
+
+        row![sidebar, divider, pane]
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+    }
+
+    fn settings_sidebar_view(&self) -> Element<'_, Message> {
+        let tokens = &self.tokens;
         let strings = self.strings;
-        let gap_xs = tokens.spacing.xs;
-        let gap_small = tokens.spacing.small;
-        let gap_medium = tokens.spacing.medium;
-        let gap_large = tokens.spacing.large;
+        let spacing = &tokens.spacing;
+        let entries = [
+            (strings.settings_section_shell, SettingsSection::Shell),
+            (strings.settings_section_input, SettingsSection::Input),
+            (strings.settings_section_about, SettingsSection::About),
+        ];
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
+        for (label, section) in entries {
+            let selected = self.settings.section == section;
+            let style_tokens = tokens.clone();
+            let label_tokens = tokens.clone();
+            let label_font = if selected {
+                style::medium_font(tokens)
+            } else {
+                style::ui_font(tokens)
+            };
+            items.push(
+                button(
+                    row![
+                        text(label)
+                            .size(tokens.typography.font_size_body)
+                            .font(label_font)
+                            .style(move |_| style::text_style(&label_tokens))
+                    ]
+                    .width(Length::Fill)
+                    .align_y(Alignment::Center)
+                    .padding([spacing.small, spacing.medium]),
+                )
+                .on_press(Message::SettingsSectionSelected(section))
+                .padding(0)
+                .width(Length::Fill)
+                .style(move |_, status| settings_nav_button_style(&style_tokens, selected, status))
+                .into(),
+            );
+        }
+        let sidebar_tokens = tokens.clone();
+        container(column(items).spacing(spacing.xs).width(Length::Fill))
+            .padding([tokens.spacing.xl, tokens.spacing.large])
+            .width(Length::Fixed(SETTINGS_SIDEBAR_WIDTH))
+            .height(Length::Fill)
+            .style(move |_| settings_sidebar_style(&sidebar_tokens))
+            .into()
+    }
+
+    fn settings_pane_view(&self) -> Element<'_, Message> {
+        let tokens = &self.tokens;
+        let strings = self.strings;
+        let spacing = &tokens.spacing;
+        let gap_small = spacing.small;
+        let gap_medium = spacing.medium;
+        let gap_large = spacing.large;
         let size_body = tokens.typography.font_size_body;
         let size_small = tokens.typography.font_size_small;
-        let size_title = tokens.typography.font_size_title;
+        let size_large = tokens.typography.font_size_large;
         let form = &self.settings.form;
         let errors = &self.settings.errors;
 
-        let mut sections: Vec<Element<'_, Message>> = Vec::new();
-        let title_tokens = tokens.clone();
-        sections.push(
-            text(strings.settings_title)
-                .size(size_title)
-                .style(move |_| style::text_style(&title_tokens))
-                .into(),
-        );
+        let section_title = match self.settings.section {
+            SettingsSection::Shell => strings.settings_section_shell,
+            SettingsSection::Input => strings.settings_section_input,
+            SettingsSection::About => strings.settings_section_about,
+        };
+        let heading_tokens = tokens.clone();
+        let heading = text(section_title)
+            .size(size_large)
+            .font(style::bold_font(tokens))
+            .style(move |_| style::text_style(&heading_tokens));
+
+        let mut pane_items: Vec<Element<'_, Message>> = vec![heading.into()];
         if let Some(error) = &self.settings.save_error {
-            sections.push(info_banner(tokens, error.clone(), tokens.colors.error));
+            pane_items.push(info_banner(tokens, error.clone(), tokens.colors.error));
         }
         if let Some(error) = &self.settings.wm_reload_error {
-            sections.push(info_banner(tokens, error.clone(), tokens.colors.error));
+            pane_items.push(info_banner(tokens, error.clone(), tokens.colors.error));
         }
 
-        sections.push(settings_section_heading(
-            tokens,
-            strings.settings_section_shell,
-        ));
-        sections.push(settings_field(
-            tokens,
-            strings.settings_background_label,
-            strings.settings_background_placeholder,
-            &form.background_image,
-            Message::SettingsBackgroundChanged,
-            errors
-                .background_image
-                .map(|error| settings_field_error_label(strings, error).to_owned()),
-        ));
-        let label_tokens = tokens.clone();
-        sections.push(
-            text(strings.settings_panel_position_label)
-                .size(size_small)
-                .style(move |_| style::muted_text_style(&label_tokens))
-                .into(),
-        );
-        let top_selected = form.panel_position == "top";
-        let bottom_selected = form.panel_position == "bottom";
-        let top_button = components::toggle_button(
-            tokens,
-            strings.settings_panel_top,
-            Message::SettingsPanelPosition("top".to_owned()),
-            top_selected,
-        )
-        .width(Length::Fill);
-        let bottom_button = components::toggle_button(
-            tokens,
-            strings.settings_panel_bottom,
-            Message::SettingsPanelPosition("bottom".to_owned()),
-            bottom_selected,
-        )
-        .width(Length::Fill);
-        let mut panel_items: Vec<Element<'_, Message>> = vec![
-            row![top_button, bottom_button]
-                .spacing(gap_small)
+        let content: Element<'_, Message> = match self.settings.section {
+            SettingsSection::Shell => {
+                let background_field = settings_field(
+                    tokens,
+                    strings.settings_background_label,
+                    strings.settings_background_placeholder,
+                    &form.background_image,
+                    Message::SettingsBackgroundChanged,
+                    errors
+                        .background_image
+                        .map(|error| settings_field_error_label(strings, error).to_owned()),
+                );
+                let label_tokens = tokens.clone();
+                let position_label = text(strings.settings_panel_position_label)
+                    .size(size_small)
+                    .style(move |_| style::muted_text_style(&label_tokens));
+                let top_selected = form.panel_position == "top";
+                let bottom_selected = form.panel_position == "bottom";
+                let top_button = components::toggle_button(
+                    tokens,
+                    strings.settings_panel_top,
+                    Message::SettingsPanelPosition("top".to_owned()),
+                    top_selected,
+                )
+                .width(Length::Fill);
+                let bottom_button = components::toggle_button(
+                    tokens,
+                    strings.settings_panel_bottom,
+                    Message::SettingsPanelPosition("bottom".to_owned()),
+                    bottom_selected,
+                )
+                .width(Length::Fill);
+                let track_tokens = tokens.clone();
+                let segmented = container(
+                    row![top_button, bottom_button]
+                        .spacing(gap_small)
+                        .width(Length::Fill),
+                )
+                .padding(spacing.xs)
                 .width(Length::Fill)
-                .into(),
-        ];
-        if let Some(error) = errors.panel_position {
-            panel_items.push(settings_error_text(
-                tokens,
-                settings_field_error_label(strings, error).to_owned(),
-            ));
-        }
-        sections.push(
-            column(panel_items)
-                .spacing(gap_xs)
-                .width(Length::Fill)
-                .into(),
-        );
+                .style(move |_| segmented_control_style(&track_tokens));
+                let mut position_items: Vec<Element<'_, Message>> =
+                    vec![position_label.into(), segmented.into()];
+                if let Some(error) = errors.panel_position {
+                    position_items.push(settings_error_text(
+                        tokens,
+                        settings_field_error_label(strings, error).to_owned(),
+                    ));
+                }
+                let position_block = column(position_items)
+                    .spacing(gap_small)
+                    .width(Length::Fill);
+                let card = components::card(
+                    tokens,
+                    column![background_field, position_block]
+                        .spacing(spacing.xl)
+                        .width(Length::Fill),
+                )
+                .height(Length::Shrink);
+                column![card]
+                    .width(Length::Fill)
+                    .height(Length::Shrink)
+                    .into()
+            }
+            SettingsSection::Input => {
+                let mut keyboard_fields: Vec<Element<'_, Message>> = vec![
+                    settings_field(
+                        tokens,
+                        strings.settings_keyboard_layout_label,
+                        strings.settings_keyboard_layout_placeholder,
+                        &form.keyboard_layout,
+                        Message::SettingsKeyboardLayoutChanged,
+                        errors
+                            .keyboard_layout
+                            .map(|error| settings_field_error_label(strings, error).to_owned()),
+                    ),
+                    settings_field(
+                        tokens,
+                        strings.settings_keyboard_variant_label,
+                        strings.settings_keyboard_variant_placeholder,
+                        &form.keyboard_variant,
+                        Message::SettingsKeyboardVariantChanged,
+                        errors
+                            .keyboard_variant
+                            .map(|error| settings_field_error_label(strings, error).to_owned()),
+                    ),
+                    settings_field(
+                        tokens,
+                        strings.settings_keyboard_options_label,
+                        strings.settings_keyboard_options_placeholder,
+                        &form.keyboard_options,
+                        Message::SettingsKeyboardOptionsChanged,
+                        errors
+                            .keyboard_options
+                            .map(|error| settings_field_error_label(strings, error).to_owned()),
+                    ),
+                ];
+                let keyboard_card = components::card(
+                    tokens,
+                    column(std::mem::take(&mut keyboard_fields))
+                        .spacing(spacing.xl)
+                        .width(Length::Fill),
+                )
+                .height(Length::Shrink);
 
-        sections.push(settings_section_heading(
-            tokens,
-            strings.settings_section_input,
-        ));
-        sections.push(settings_field(
-            tokens,
-            strings.settings_keyboard_layout_label,
-            strings.settings_keyboard_layout_placeholder,
-            &form.keyboard_layout,
-            Message::SettingsKeyboardLayoutChanged,
-            errors
-                .keyboard_layout
-                .map(|error| settings_field_error_label(strings, error).to_owned()),
-        ));
-        sections.push(settings_field(
-            tokens,
-            strings.settings_keyboard_variant_label,
-            strings.settings_keyboard_variant_placeholder,
-            &form.keyboard_variant,
-            Message::SettingsKeyboardVariantChanged,
-            errors
-                .keyboard_variant
-                .map(|error| settings_field_error_label(strings, error).to_owned()),
-        ));
-        sections.push(settings_field(
-            tokens,
-            strings.settings_keyboard_options_label,
-            strings.settings_keyboard_options_placeholder,
-            &form.keyboard_options,
-            Message::SettingsKeyboardOptionsChanged,
-            errors
-                .keyboard_options
-                .map(|error| settings_field_error_label(strings, error).to_owned()),
-        ));
-        let hint_tokens = tokens.clone();
-        sections.push(
-            text(strings.settings_keybindings_heading)
-                .size(size_small)
-                .style(move |_| style::colored_text_style(hint_tokens.colors.text))
-                .into(),
-        );
-        let hint_tokens = tokens.clone();
-        sections.push(
-            text(strings.settings_chord_hint)
-                .size(size_small)
-                .style(move |_| style::muted_text_style(&hint_tokens))
-                .into(),
-        );
-        for action in KNOWN_ACTIONS {
-            let chord = form
-                .keybindings
-                .get(action)
-                .map(String::as_str)
-                .unwrap_or("");
-            let error = errors
-                .keybindings
-                .get(action)
-                .map(|error| settings_chord_error_label(strings, *error).to_owned());
-            sections.push(settings_keybinding_row(
-                tokens,
-                keybinding_action_label(strings, action),
-                action,
-                chord,
-                strings.settings_keybinding_placeholder,
-                error,
-            ));
-        }
+                let hint_tokens = tokens.clone();
+                let keybindings_heading = text(strings.settings_keybindings_heading)
+                    .size(size_small)
+                    .font(style::medium_font(tokens))
+                    .style(move |_| style::colored_text_style(hint_tokens.colors.text));
+                let hint_tokens = tokens.clone();
+                let hint = text(strings.settings_chord_hint)
+                    .size(size_small)
+                    .style(move |_| style::muted_text_style(&hint_tokens));
 
-        sections.push(settings_section_heading(
-            tokens,
-            strings.settings_section_about,
-        ));
-        let version = format!(
-            "{}: {}",
-            strings.settings_version_label,
-            env!("CARGO_PKG_VERSION")
-        );
-        let version_tokens = tokens.clone();
-        sections.push(
-            text(version)
-                .size(size_body)
-                .style(move |_| style::muted_text_style(&version_tokens))
-                .into(),
-        );
+                let mut keybinding_rows: Vec<Element<'_, Message>> = Vec::new();
+                for action in KNOWN_ACTIONS {
+                    let chord = form
+                        .keybindings
+                        .get(action)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    let error = errors
+                        .keybindings
+                        .get(action)
+                        .map(|error| settings_chord_error_label(strings, *error).to_owned());
+                    keybinding_rows.push(settings_keybinding_row(
+                        tokens,
+                        keybinding_action_label(strings, action),
+                        action,
+                        chord,
+                        strings.settings_keybinding_placeholder,
+                        error,
+                    ));
+                }
+                let keybindings_card = components::card(
+                    tokens,
+                    column(keybinding_rows)
+                        .spacing(gap_large)
+                        .width(Length::Fill),
+                )
+                .height(Length::Shrink);
 
+                column![keyboard_card, keybindings_heading, hint, keybindings_card,]
+                    .spacing(gap_medium)
+                    .width(Length::Fill)
+                    .into()
+            }
+            SettingsSection::About => {
+                let version = format!(
+                    "{}: {}",
+                    strings.settings_version_label,
+                    env!("CARGO_PKG_VERSION")
+                );
+                let app_name_tokens = tokens.clone();
+                let app_name = text(strings.settings_app_name)
+                    .size(tokens.typography.font_size_large)
+                    .font(style::bold_font(tokens))
+                    .style(move |_| style::text_style(&app_name_tokens));
+                let version_tokens = tokens.clone();
+                let version_text = text(version)
+                    .size(size_body)
+                    .style(move |_| style::muted_text_style(&version_tokens));
+                let about_card = components::card(
+                    tokens,
+                    column![
+                        icons::icon_sized_from(tokens, 64, |icons| &icons.settings)
+                            .width(Length::Fixed(64.0))
+                            .height(Length::Fixed(64.0)),
+                        app_name,
+                        version_text,
+                    ]
+                    .spacing(gap_medium)
+                    .align_x(Alignment::Center)
+                    .width(Length::Fill),
+                )
+                .width(Length::Fixed(420.0))
+                .height(Length::Shrink);
+                container(about_card)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .center_x(Length::Fill)
+                    .center_y(Length::Fill)
+                    .into()
+            }
+        };
+
+        let scroll = scrollable(content).height(Length::Fill).width(Length::Fill);
+        let separator_tokens = tokens.clone();
+        let separator = container(Space::new().width(Length::Fill).height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fixed(1.0))
+            .style(move |_| iced::widget::container::Style {
+                background: Some(Background::Color(style::to_iced_color(style::mix(
+                    separator_tokens.colors.surface,
+                    separator_tokens.colors.border,
+                    0.30,
+                )))),
+                ..Default::default()
+            });
         let footer = row![
             Space::new().width(Length::Fill),
             components::secondary_button(tokens, strings.settings_cancel, Message::SettingsCancel),
@@ -3259,23 +3622,19 @@ impl ShellApp {
         .spacing(gap_small)
         .align_y(Alignment::Center)
         .width(Length::Fill);
-        let content = column(sections).spacing(gap_medium).width(Length::Fill);
-        let scroll = scrollable(content).height(Length::Fill).width(Length::Fill);
-        let layout = column![scroll, footer]
+
+        pane_items.push(scroll.into());
+        pane_items.push(separator.into());
+        pane_items.push(footer.into());
+        column(pane_items)
             .spacing(gap_medium)
             .width(Length::Fill)
-            .height(Length::Fill);
-        let root_tokens = tokens.clone();
-        container(layout)
-            .padding(gap_large)
-            .width(Length::Fill)
             .height(Length::Fill)
-            .style(move |_| style::background(&root_tokens))
             .into()
     }
 
     fn background_view(&self, output_id: Option<u32>) -> Element<'_, Message> {
-        let background = image_widget(self.background.clone())
+        let background = image_widget(self.background.handle.clone())
             .width(Length::Fill)
             .height(Length::Fill)
             .content_fit(ContentFit::Cover);
@@ -3329,14 +3688,17 @@ impl ShellApp {
                     .width(Length::Fill)
                     .center_x(Length::Fill),
                 ]
-                .spacing(tokens.spacing.xs)
+                .spacing(tokens.spacing.small)
                 .align_x(Alignment::Center)
                 .width(Length::Fill);
                 let button_tokens = tokens.clone();
                 items.push(
                     button(content)
                         .on_press(Message::DesktopIconClicked(index))
-                        .padding([6.0, 4.0])
+                        .padding([
+                            tokens.spacing.small + tokens.spacing.xs,
+                            tokens.spacing.small,
+                        ])
                         .width(Length::Fixed(DESKTOP_CELL_WIDTH - 8.0))
                         .style(move |_, status| {
                             desktop_icon_style(&button_tokens, selected, status)
@@ -3346,22 +3708,22 @@ impl ShellApp {
             }
             rows.push(
                 row(items)
-                    .spacing(tokens.spacing.xs)
+                    .spacing(tokens.spacing.small)
                     .width(Length::Fill)
                     .into(),
             );
         }
         let top_padding = if self.config.panel.is_bottom() {
-            12.0
+            tokens.spacing.large
         } else {
-            self.panel_height as f32 + 12.0
+            self.panel_height as f32 + tokens.spacing.large
         };
         let grid = container(
             column(rows)
-                .spacing(tokens.spacing.small)
+                .spacing(tokens.spacing.medium)
                 .width(Length::Fill),
         )
-        .padding([top_padding, 16.0])
+        .padding([top_padding, tokens.spacing.xl])
         .width(Length::Fill)
         .height(Length::Fill)
         .align_x(Alignment::Start)
@@ -3378,35 +3740,28 @@ impl ShellApp {
         let spacing = &tokens.spacing;
         let size_body = tokens.typography.font_size_body;
         let size_small = tokens.typography.font_size_small;
+        let size_large = tokens.typography.font_size_large;
+
+        let clock_tokens = tokens.clone();
+        let clock = column![
+            text(&self.clock.time)
+                .size(tokens.typography.font_size_title * 2.0)
+                .font(style::medium_font(tokens))
+                .style(move |_| style::text_style(&clock_tokens)),
+            text(&self.clock.date)
+                .size(size_body)
+                .style(move |_| style::muted_text_style(tokens)),
+        ]
+        .align_x(Alignment::Center)
+        .spacing(spacing.xs);
+        let user = text(self.lock.display_name.clone())
+            .size(size_large)
+            .font(style::medium_font(tokens));
+        let status = text(strings.lock_title)
+            .size(size_small)
+            .style(move |_| style::muted_text_style(tokens));
 
         let mut items: Vec<Element<'_, Message>> = Vec::new();
-        let title_tokens = tokens.clone();
-        items.push(
-            text("FoxyCat")
-                .size(tokens.typography.font_size_title)
-                .style(move |_| style::text_style(&title_tokens))
-                .into(),
-        );
-        let clock_tokens = tokens.clone();
-        items.push(
-            column![
-                text(&self.clock.time).size(tokens.typography.font_size_title),
-                text(&self.clock.date)
-                    .size(size_small)
-                    .style(move |_| style::muted_text_style(&clock_tokens)),
-            ]
-            .align_x(Alignment::Center)
-            .spacing(2.0)
-            .into(),
-        );
-        items.push(text(self.lock.display_name.clone()).size(size_body).into());
-        items.push(
-            text(strings.lock_title)
-                .size(size_small)
-                .style(move |_| style::muted_text_style(tokens))
-                .into(),
-        );
-
         if let Some(error) = &self.lock.error {
             items.push(info_banner(tokens, error.clone(), tokens.colors.error));
         }
@@ -3423,7 +3778,12 @@ impl ShellApp {
             );
         } else if let Some(prompt) = &self.lock.prompt {
             if prompt.requires_input() {
-                items.push(text(prompt.message().to_owned()).size(size_body).into());
+                items.push(
+                    text(prompt.message().to_owned())
+                        .size(size_small)
+                        .style(move |_| style::muted_text_style(tokens))
+                        .into(),
+                );
                 items.push(
                     components::text_input(
                         tokens,
@@ -3475,17 +3835,32 @@ impl ShellApp {
                 .width(Length::Fill)
                 .align_x(Alignment::Center),
         )
-        .width(Length::Fixed(420.0));
+        .width(Length::Fixed(380.0));
         let card_layer = container(card)
             .width(Length::Fill)
             .height(Length::Fill)
             .center_x(Length::Fill)
             .center_y(Length::Fill);
-        let background = image_widget(self.background.clone())
+        let center = column![clock, user, status, card_layer,]
+            .spacing(spacing.medium)
+            .align_x(Alignment::Center)
+            .width(Length::Fill)
+            .height(Length::Fill);
+        let center = container(center)
+            .padding(tokens.spacing.xl * 2.0)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_y(Alignment::Center);
+        let background = image_widget(self.background.handle.clone())
             .width(Length::Fill)
             .height(Length::Fill)
             .content_fit(ContentFit::Cover);
-        stack([background.into(), card_layer.into()])
+        let scrim_tokens = tokens.clone();
+        let scrim = container(Space::new().width(Length::Fill).height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_| style::scrim(&scrim_tokens));
+        stack([background.into(), scrim.into(), center.into()])
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
@@ -3501,11 +3876,11 @@ impl ShellApp {
         let launcher_active = self.launcher.open;
         let launcher_button = button(
             icons::icon_from(tokens, |icons| &icons.launcher)
-                .width(20)
-                .height(20),
+                .width(18)
+                .height(18),
         )
         .on_press(Message::ToggleLauncher)
-        .padding([6.0, 6.0])
+        .padding([spacing.small + spacing.xs, spacing.small + spacing.xs])
         .style(move |_, status| panel_button_style(&launcher_tokens, launcher_active, status));
 
         let mut workspace_buttons: Vec<Element<'_, Message>> = Vec::new();
@@ -3514,11 +3889,15 @@ impl ShellApp {
             let button_tokens = tokens.clone();
             let label = workspace.name.clone();
             workspace_buttons.push(
-                button(text(label).size(size_small))
-                    .on_press(Message::WorkspaceActivated(workspace.id))
-                    .padding([5.0, 8.0])
-                    .style(move |_, status| panel_button_style(&button_tokens, active, status))
-                    .into(),
+                button(
+                    text(label)
+                        .size(size_small)
+                        .font(style::medium_font(tokens)),
+                )
+                .on_press(Message::WorkspaceActivated(workspace.id))
+                .padding([spacing.small, spacing.medium])
+                .style(move |_, status| panel_button_style(&button_tokens, active, status))
+                .into(),
             );
         }
         let workspace_row = row(workspace_buttons)
@@ -3531,10 +3910,16 @@ impl ShellApp {
             .map(|title| truncate_title(title, MAX_TITLE_CHARS))
             .unwrap_or_default();
         let title_tokens = tokens.clone();
-        let title_text = text(title)
-            .size(size_body)
-            .width(Length::Fill)
-            .style(move |_| style::text_style(&title_tokens));
+        let title_text = container(
+            text(title)
+                .size(size_body)
+                .font(style::medium_font(tokens))
+                .width(Length::Fill)
+                .style(move |_| style::text_style(&title_tokens)),
+        )
+        .padding([0.0, spacing.medium])
+        .width(Length::Fill)
+        .align_y(Alignment::Center);
 
         let network = &self.network_snapshot;
         let wifi_active = self.quick_panel == Some(QuickPanelKind::Wifi)
@@ -3559,10 +3944,14 @@ impl ShellApp {
                     .into(),
             );
         }
-        let wifi_button = button(row(wifi_content).spacing(3.0).align_y(Alignment::Center))
-            .on_press(Message::QuickPanelRequested(QuickPanelKind::Wifi))
-            .padding([5.0, 6.0])
-            .style(move |_, status| panel_button_style(&wifi_tokens, wifi_active, status));
+        let wifi_button = button(
+            row(wifi_content)
+                .spacing(spacing.xs)
+                .align_y(Alignment::Center),
+        )
+        .on_press(Message::QuickPanelRequested(QuickPanelKind::Wifi))
+        .padding([spacing.small, spacing.small + spacing.xs])
+        .style(move |_, status| panel_button_style(&wifi_tokens, wifi_active, status));
 
         let bluetooth = &self.bluetooth_snapshot;
         let bluetooth_active = self.quick_panel == Some(QuickPanelKind::Bluetooth)
@@ -3576,7 +3965,7 @@ impl ShellApp {
                 .height(18),
         )
         .on_press(Message::QuickPanelRequested(QuickPanelKind::Bluetooth))
-        .padding([6.0, 6.0])
+        .padding([spacing.small, spacing.small + spacing.xs])
         .style(move |_, status| panel_button_style(&bluetooth_tokens, bluetooth_active, status));
 
         let audio = &self.audio_snapshot;
@@ -3605,20 +3994,26 @@ impl ShellApp {
                     .into(),
             );
         }
-        let volume_button = button(row(volume_content).spacing(3.0).align_y(Alignment::Center))
-            .on_press(Message::QuickPanelRequested(QuickPanelKind::Volume))
-            .padding([5.0, 6.0])
-            .style(move |_, status| panel_button_style(&volume_tokens, volume_active, status));
+        let volume_button = button(
+            row(volume_content)
+                .spacing(spacing.xs)
+                .align_y(Alignment::Center),
+        )
+        .on_press(Message::QuickPanelRequested(QuickPanelKind::Volume))
+        .padding([spacing.small, spacing.small + spacing.xs])
+        .style(move |_, status| panel_button_style(&volume_tokens, volume_active, status));
 
-        let clock_tokens = tokens.clone();
-        let clock_column = column![
-            text(&self.clock.time).size(size_body),
+        let date_tokens = tokens.clone();
+        let clock_row = row![
             text(&self.clock.date)
                 .size(size_small)
-                .style(move |_| style::muted_text_style(&clock_tokens)),
+                .style(move |_| style::muted_text_style(&date_tokens)),
+            text(&self.clock.time)
+                .size(size_body)
+                .font(style::medium_font(tokens)),
         ]
-        .align_x(Alignment::End)
-        .spacing(0.0);
+        .spacing(spacing.small)
+        .align_y(Alignment::Center);
 
         let session_tokens = tokens.clone();
         let session_active = self.session_menu.open;
@@ -3628,27 +4023,43 @@ impl ShellApp {
                 .height(18),
         )
         .on_press(Message::SessionMenuRequested)
-        .padding([7.0, 7.0])
+        .padding([spacing.small + spacing.xs, spacing.small + spacing.xs])
         .style(move |_, status| panel_button_style(&session_tokens, session_active, status));
 
         let surface_tokens = tokens.clone();
-        container(
-            row![
-                launcher_button,
-                workspace_row,
-                container(title_text).padding([0.0, spacing.small]),
-                wifi_button,
-                bluetooth_button,
-                volume_button,
-                clock_column,
-                session_button,
-            ]
-            .spacing(spacing.small)
-            .align_y(Alignment::Center)
-            .width(Length::Fill),
-        )
-        .padding([0.0, 6.0])
+        let separator_tokens = tokens.clone();
+        let separator = container(Space::new().width(Length::Fill).height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fixed(1.0))
+            .style(move |_| iced::widget::container::Style {
+                background: Some(Background::Color(style::to_iced_color(style::mix(
+                    separator_tokens.colors.surface,
+                    separator_tokens.colors.border,
+                    0.35,
+                )))),
+                ..Default::default()
+            });
+        let content_row = row![
+            launcher_button,
+            workspace_row,
+            title_text,
+            wifi_button,
+            bluetooth_button,
+            volume_button,
+            clock_row,
+            session_button,
+        ]
+        .spacing(spacing.medium)
         .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        container(
+            column![content_row, separator]
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .padding([0.0, spacing.large])
         .width(Length::Fill)
         .height(Length::Fill)
         .style(move |_| panel_background(&surface_tokens))
@@ -3703,24 +4114,69 @@ impl ShellApp {
                         .height(Length::Fixed(DOCK_ICON_SIZE)),
                 )
                 .on_press(Message::DockEntryActivated(index))
-                .padding([6.0, 6.0])
+                .padding([spacing.small + spacing.xs, spacing.small + spacing.xs])
                 .style(move |_, status| panel_button_style(&button_tokens, false, status))
                 .into(),
             );
         }
-        let entries_row = row(entries).spacing(spacing.xs).align_y(Alignment::Center);
-        let surface_tokens = tokens.clone();
-        let content = container(entries_row)
-            .padding([8.0, DOCK_PADDING])
+        let entries_row = row(entries)
+            .spacing(spacing.medium)
+            .align_y(Alignment::Center);
+        let (output_width, output_height) = self
+            .primary_output_id()
+            .and_then(|id| self.outputs.get(&id))
+            .map(|output| (output.width(), output.height()))
+            .unwrap_or((1280, 720));
+        let width = self.dock_width(output_width);
+        let height = DOCK_HEIGHT as u32;
+        let margin = self.dock_margin.unwrap_or_else(|| self.dock_margin_for());
+        let left = margin.left;
+        let top = output_height as i32 - margin.bottom - height as i32;
+        let backdrop =
+            self.background
+                .backdrop_crop(output_width, output_height, left, top, width, height);
+        let panel_tokens = tokens.clone();
+        let panel = container(entries_row)
+            .padding([spacing.medium, DOCK_PADDING])
             .width(Length::Fill)
             .height(Length::Fill)
             .center_x(Length::Fill)
             .center_y(Length::Fill)
-            .style(move |_| panel_background(&surface_tokens));
+            .style(move |_| rounded_panel_style(&panel_tokens));
+        let content = stack([
+            image_widget(backdrop)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .content_fit(ContentFit::Fill)
+                .into(),
+            panel.into(),
+        ])
+        .width(Length::Fill)
+        .height(Length::Fill);
         mouse_area(content)
             .on_enter(Message::DockPointerEntered)
             .on_exit(Message::DockPointerLeft)
             .into()
+    }
+
+    /// Samples the background behind a corner popover surface so its rounded
+    /// panel style can be drawn over an opaque backdrop crop.
+    fn overlay_backdrop(&self, width: u32, height: u32, stack_offset: i32) -> image_widget::Handle {
+        let (output_width, output_height) = self
+            .primary_output_id()
+            .and_then(|id| self.outputs.get(&id))
+            .map(|output| (output.width(), output.height()))
+            .unwrap_or((1280, 720));
+        let right = self.tokens.spacing.small.ceil() as i32;
+        let gap = self.tokens.spacing.medium.ceil() as i32 + stack_offset;
+        let left = output_width as i32 - width as i32 - right;
+        let top = if self.config.panel.is_bottom() {
+            output_height as i32 - self.panel_height as i32 - height as i32 - gap
+        } else {
+            self.panel_height as i32 + gap
+        };
+        self.background
+            .backdrop_crop(output_width, output_height, left, top, width, height)
     }
 
     fn quick_panel_header(
@@ -3745,6 +4201,7 @@ impl ShellApp {
             icons::icon(icon_ref).width(20).height(20),
             text(title)
                 .size(tokens.typography.font_size_large)
+                .font(style::medium_font(tokens))
                 .style(move |_| style::text_style(&title_tokens)),
             Space::new().width(Length::Fill),
             components::icon_button_sized(
@@ -3775,17 +4232,30 @@ impl ShellApp {
             QuickPanelKind::Bluetooth => self.bluetooth_panel_view(),
             QuickPanelKind::Volume => self.volume_panel_view(),
         };
+        let width = QUICK_PANEL_WIDTH;
+        let height = kind.height();
+        let backdrop = self.overlay_backdrop(width, height, 0);
         let root_tokens = tokens.clone();
-        container(
+        let panel = container(
             column![header, body]
                 .spacing(tokens.spacing.medium)
                 .width(Length::Fill)
                 .height(Length::Fill),
         )
-        .padding(tokens.spacing.large)
+        .padding(tokens.spacing.xl + tokens.spacing.small)
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(move |_| style::background(&root_tokens))
+        .style(move |_| rounded_panel_style(&root_tokens));
+        stack([
+            image_widget(backdrop)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .content_fit(ContentFit::Fill)
+                .into(),
+            panel.into(),
+        ])
+        .width(Length::Fill)
+        .height(Length::Fill)
         .into()
     }
 
@@ -3959,10 +4429,17 @@ impl ShellApp {
                             .into(),
                         );
                     }
+                    let list_tokens = tokens.clone();
                     items.push(
-                        scrollable(column(rows).spacing(spacing.xs).width(Length::Fill))
-                            .height(Length::Fill)
-                            .into(),
+                        container(
+                            scrollable(column(rows).spacing(spacing.xs).width(Length::Fill))
+                                .height(Length::Fill),
+                        )
+                        .padding(spacing.small)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .style(move |_| grouped_list_style(&list_tokens))
+                        .into(),
                     );
                 }
             }
@@ -4194,10 +4671,17 @@ impl ShellApp {
                             .into(),
                         );
                     }
+                    let list_tokens = tokens.clone();
                     items.push(
-                        scrollable(column(rows).spacing(spacing.xs).width(Length::Fill))
-                            .height(Length::Fill)
-                            .into(),
+                        container(
+                            scrollable(column(rows).spacing(spacing.xs).width(Length::Fill))
+                                .height(Length::Fill),
+                        )
+                        .padding(spacing.small)
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .style(move |_| grouped_list_style(&list_tokens))
+                        .into(),
                     );
                 }
             }
@@ -4240,6 +4724,7 @@ impl ShellApp {
                 container(
                     text(format!("{percent}%"))
                         .size(tokens.typography.font_size_title)
+                        .font(style::medium_font(tokens))
                         .style(move |_| style::text_style(&percent_tokens)),
                 )
                 .width(Length::Fill)
@@ -4326,6 +4811,7 @@ impl ShellApp {
         items.push(
             text(self.strings.applications)
                 .size(size_small)
+                .font(style::medium_font(tokens))
                 .style(move |_| style::muted_text_style(tokens))
                 .into(),
         );
@@ -4374,7 +4860,8 @@ impl ShellApp {
             tokens,
             column(items).spacing(spacing.medium).width(Length::Fill),
         )
-        .width(Length::Fixed(620.0));
+        .width(Length::Fixed(640.0))
+        .height(Length::Shrink);
 
         let card_layer = container(card)
             .width(Length::Fill)
@@ -4387,7 +4874,7 @@ impl ShellApp {
         // renders black. Lay the current wallpaper underneath and dim it with
         // the scrim color to approximate a translucent Plasma backdrop.
         let scrim_backdrop = stack([
-            image_widget(self.background.clone())
+            image_widget(self.background.handle.clone())
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .content_fit(ContentFit::Cover)
@@ -4422,36 +4909,36 @@ impl ShellApp {
         let size_small = tokens.typography.font_size_small;
         let id = notification.id;
 
-        let toast_tokens = tokens.clone();
+        let app_tokens = tokens.clone();
         let app_name = text(notification.app_name.clone())
             .size(size_small)
-            .style(move |_| style::muted_text_style(tokens));
-        let summary = text(notification.summary.clone()).size(size_body);
+            .style(move |_| style::muted_text_style(&app_tokens));
+        let summary = text(notification.summary.clone())
+            .size(size_body)
+            .font(style::medium_font(tokens));
+        let body_tokens = tokens.clone();
         let body = text(notification.body.clone())
             .size(size_small)
-            .style(move |_| style::muted_text_style(tokens));
+            .style(move |_| style::muted_text_style(&body_tokens));
         let content = row![
             image_widget(notification_icon(&notification.app_icon, tokens))
-                .width(24)
-                .height(24),
+                .width(32)
+                .height(32),
             column![app_name, summary, body]
-                .spacing(1.0)
+                .spacing(spacing.xs)
                 .width(Length::Fill),
         ]
-        .spacing(spacing.small)
+        .spacing(spacing.medium)
         .align_y(Alignment::Center)
         .width(Length::Fill)
-        .padding(spacing.small);
+        .padding([spacing.medium, spacing.medium + spacing.xs]);
+        let toast_tokens = tokens.clone();
         button(content)
             .on_press(Message::DismissNotification(id))
             .padding(0)
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(move |_, status| {
-                let mut toast_style = style::secondary_button(&toast_tokens, status);
-                toast_style.border.radius = 0.0.into();
-                toast_style
-            })
+            .style(move |_, status| notification_toast_style(&toast_tokens, status))
             .into()
     }
 
@@ -4473,6 +4960,7 @@ impl ShellApp {
             children.push(
                 text(strings.session_working)
                     .size(size_body)
+                    .font(style::medium_font(tokens))
                     .style(move |_| style::muted_text_style(tokens))
                     .into(),
             );
@@ -4486,28 +4974,29 @@ impl ShellApp {
             children.push(
                 text(session_action_confirm(strings, action))
                     .size(size_body)
+                    .font(style::medium_font(tokens))
                     .into(),
             );
+            let confirm = components::action_button(
+                tokens,
+                text(strings.session_confirm)
+                    .size(size_body)
+                    .font(style::medium_font(tokens)),
+                Message::SessionMenuConfirm,
+                ActionButtonOptions::destructive().focused(self.session_menu.confirm_selected == 1),
+            )
+            .width(Length::Fill);
             let cancel = components::action_button(
                 tokens,
-                text(strings.session_cancel).size(size_body),
+                text(strings.session_cancel)
+                    .size(size_body)
+                    .font(style::medium_font(tokens)),
                 Message::SessionMenuCancel,
                 ActionButtonOptions::secondary().focused(self.session_menu.confirm_selected == 0),
             )
             .width(Length::Fill);
-            let confirm = components::action_button(
-                tokens,
-                text(strings.session_confirm).size(size_body),
-                Message::SessionMenuConfirm,
-                ActionButtonOptions::primary().focused(self.session_menu.confirm_selected == 1),
-            )
-            .width(Length::Fill);
-            children.push(
-                row![cancel, confirm]
-                    .spacing(spacing.small)
-                    .width(Length::Fill)
-                    .into(),
-            );
+            children.push(confirm.into());
+            children.push(cancel.into());
         } else {
             let selected = self.session_menu.selected;
             children.push(session_menu_button(
@@ -4524,6 +5013,7 @@ impl ShellApp {
                 selected == 1,
                 Message::SessionMenuAction(SessionAction::Logout),
             ));
+            children.push(menu_separator(tokens));
             children.push(session_menu_button(
                 tokens,
                 icons::icon_handle(&tokens.icons.reboot),
@@ -4545,6 +5035,7 @@ impl ShellApp {
                 selected == 4,
                 Message::SessionMenuAction(SessionAction::Suspend),
             ));
+            children.push(menu_separator(tokens));
             children.push(session_menu_button(
                 tokens,
                 icons::icon_handle(&tokens.icons.settings),
@@ -4554,13 +5045,29 @@ impl ShellApp {
             ));
         }
 
+        let backdrop = self.overlay_backdrop(SESSION_MENU_WIDTH, SESSION_MENU_HEIGHT, 0);
         let root_tokens = tokens.clone();
-        container(column(children).spacing(spacing.xs).width(Length::Fill))
-            .padding(spacing.small)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(move |_| style::background(&root_tokens))
-            .into()
+        let panel = container(
+            column(children)
+                .spacing(spacing.xs)
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .padding(spacing.medium)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(move |_| rounded_panel_style(&root_tokens));
+        stack([
+            image_widget(backdrop)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .content_fit(ContentFit::Fill)
+                .into(),
+            panel.into(),
+        ])
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
     }
 }
 
@@ -4597,7 +5104,7 @@ pub fn run_shell(locale: Locale) -> Result<(), String> {
 
     let tokens = FoxyTheme::default();
     let iced_theme = style::iced_theme(&tokens);
-    let background = load_background(&config, &tokens);
+    let background = BackgroundData::load(&config, &tokens);
     let height = panel_height(&tokens);
     let initial_clock = now_datetime(locale);
     let (shell_broadcast, shell_events) = channel();
@@ -4843,7 +5350,7 @@ mod tests {
             lock: LockState::unlocked(),
             lock_input_id: iced::widget::Id::unique(),
             env_session_id: None,
-            background: load_background(&ShellConfig::default(), &tokens),
+            background: BackgroundData::load(&ShellConfig::default(), &tokens),
             panel_height: panel_height(&tokens),
             outputs: BTreeMap::new(),
             windows: HashMap::new(),
@@ -5089,7 +5596,10 @@ mod tests {
         assert_eq!(truncate_title("abcdefghij", 5), "abcd\u{2026}");
         let tokens = FoxyTheme::default();
         let height = panel_height(&tokens);
-        assert!(height >= 40);
+        assert!(
+            height >= 32,
+            "compact menu-bar panel height derives from tokens"
+        );
         for edge in [surfaces::VerticalEdge::Top, surfaces::VerticalEdge::Bottom] {
             let panel =
                 surfaces::panel_layer(edge, height, OutputOption::OutputName("DP-1".to_owned()));
@@ -5474,6 +5984,32 @@ mod tests {
         app.settings.form.panel_position = "bottom".to_owned();
         let _ = app.update(Message::WindowClosed(closed_window));
         assert!(app.settings_window.is_none());
+    }
+
+    /// REQ: FR-SHELL-018 — the settings window exposes sidebar navigation
+    /// between all three sections and keeps the selected section across renders.
+    #[test]
+    fn settings_window_sidebar_navigation_renders_all_sections() {
+        let mut app = test_app();
+        app.outputs.insert(1, output_snapshot(1, "DP-1", (0, 0)));
+        let _ = app.update(Message::SessionMenuSettings);
+        let settings_window = app.settings_window.expect("settings window");
+        assert_eq!(app.settings.section, SettingsSection::Shell);
+        let _ = app.view(settings_window);
+        for section in [
+            SettingsSection::Input,
+            SettingsSection::About,
+            SettingsSection::Shell,
+        ] {
+            let _ = app.update(Message::SettingsSectionSelected(section));
+            assert_eq!(app.settings.section, section);
+            let _ = app.view(settings_window);
+        }
+        // Selecting a section with the settings window closed is a no-op.
+        let _ = app.update(Message::SettingsCancel);
+        let previous = app.settings.section;
+        let _ = app.update(Message::SettingsSectionSelected(SettingsSection::About));
+        assert_eq!(app.settings.section, previous);
     }
 
     /// REQ: FR-SHELL-018 — settings toplevel action carries app_id
