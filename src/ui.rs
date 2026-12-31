@@ -37,8 +37,8 @@ use foxycat_ui::outputs::{logical_position, logical_size};
 use foxycat_ui::shell::{
     Anchor, ExWlSettings, ExWlShellCustomAction, ExWlShellCustomActionWithId,
     IcedXdgWindowSettings, KeyboardInteractivity, Layer, LayerShellSettings, LayerSize, Margin,
-    NewLayerShellSettings, OutputOption, PixelSize, ShellEvent, ShellReceiver, ShellType,
-    StartMode, channel, daemon,
+    NewLayerShellSettings, OutputOption, PixelSize, RedrawScope, ShellEvent, ShellReceiver,
+    ShellType, StartMode, channel, daemon,
 };
 use foxycat_ui::theme::{Color as TokenColor, Theme as FoxyTheme};
 use foxycat_ui::{components, icons, style, surfaces};
@@ -71,6 +71,7 @@ use crate::settings::{
     KNOWN_ACTIONS, SettingsChordError, SettingsErrors, SettingsFieldError, SettingsForm,
     SettingsPaths, load_settings_form, signal_parent_sighup, validate_settings,
 };
+use crate::tray::{TrayCommand, TrayHandle, TrayItem, spawn_tray_service};
 use crate::wm_ipc::{ShellState, WmIpcCommand, WmIpcEvent, spawn_wm_client_from_env};
 
 const MAX_TITLE_CHARS: usize = 48;
@@ -138,10 +139,6 @@ impl OutputSnapshot {
     fn width(&self) -> u32 {
         self.logical_size.0.max(1) as u32
     }
-
-    fn height(&self) -> u32 {
-        self.logical_size.1.max(1) as u32
-    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -203,6 +200,25 @@ enum DockEntryKind {
     Files,
     Settings,
     Application(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DockDisplayKind {
+    Terminal,
+    Files,
+    Settings,
+    Application(usize),
+    Running {
+        key: String,
+        toplevel: u64,
+        app_index: Option<usize>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct DockDisplayEntry {
+    kind: DockDisplayKind,
+    focused: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -385,6 +401,10 @@ enum Message {
         window: window::Id,
         margin: Margin,
     },
+    DockLayout {
+        window: window::Id,
+        width: u32,
+    },
     Network(NetworkSnapshot),
     QuickPanelRequested(QuickPanelKind),
     CloseQuickPanel,
@@ -407,6 +427,14 @@ enum Message {
     VolumeSliderChanged(f32),
     VolumeSliderReleased,
     VolumeMuteToggle,
+    Tray(Vec<TrayItem>),
+    TrayActivated(String),
+    TraySecondaryActivate(String),
+    TrayContextMenu(String),
+    TrayScroll {
+        key: String,
+        delta: i32,
+    },
 }
 
 impl TryInto<ExWlShellCustomActionWithId> for Message {
@@ -433,6 +461,13 @@ impl TryInto<ExWlShellCustomActionWithId> for Message {
             Self::DockMargin { window, margin } => Ok(ExWlShellCustomActionWithId::new(
                 Some(window),
                 ExWlShellCustomAction::MarginChange(margin),
+            )),
+            Self::DockLayout { window, width } => Ok(ExWlShellCustomActionWithId::new(
+                Some(window),
+                ExWlShellCustomAction::LayoutChange {
+                    anchor: Anchor::Bottom | Anchor::Left,
+                    size: LayerSize::px(width, DOCK_HEIGHT as u32),
+                },
             )),
             other => Err(other),
         }
@@ -561,6 +596,16 @@ fn bluetooth_stream(slot: &ChannelSlot<BluetoothEvent>) -> BoxStream<'static, Me
         let mut receiver = receiver?;
         let event = receiver.next().await?;
         Some((Message::Bluetooth(event), Some(receiver)))
+    })
+    .boxed()
+}
+
+fn tray_stream(slot: &ChannelSlot<Vec<TrayItem>>) -> BoxStream<'static, Message> {
+    let receiver = slot.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+    futures::stream::unfold(receiver, |receiver| async move {
+        let mut receiver = receiver?;
+        let items = receiver.next().await?;
+        Some((Message::Tray(items), Some(receiver)))
     })
     .boxed()
 }
@@ -697,9 +742,6 @@ pub fn default_background_rgba(width: u32, height: u32, tokens: &FoxyTheme) -> V
 #[derive(Clone)]
 struct BackgroundData {
     handle: image_widget::Handle,
-    width: u32,
-    height: u32,
-    rgba: Arc<Vec<u8>>,
 }
 
 impl BackgroundData {
@@ -707,15 +749,10 @@ impl BackgroundData {
         if let Some(path) = &config.background.image {
             if path.is_absolute()
                 && image::image_dimensions(path).is_ok()
-                && let Ok(decoded) = image::open(path)
+                && image::open(path).is_ok()
             {
-                let rgba = decoded.to_rgba8();
-                let (width, height) = rgba.dimensions();
                 return Self {
                     handle: image_widget::Handle::from_path(path),
-                    width,
-                    height,
-                    rgba: Arc::new(rgba.into_raw()),
                 };
             }
             warn!(
@@ -725,81 +762,9 @@ impl BackgroundData {
         }
         let width = 1280;
         let height = 720;
-        let rgba = Arc::new(default_background_rgba(width, height, tokens));
-        let handle = image_widget::Handle::from_rgba(width, height, (*rgba).clone());
-        Self {
-            handle,
-            width,
-            height,
-            rgba,
-        }
-    }
-
-    /// Samples the cover-cropped background at an output logical pixel.
-    fn sample(&self, output_x: f32, output_y: f32, out_w: u32, out_h: u32) -> [u8; 4] {
-        let iw = self.width.max(1) as f32;
-        let ih = self.height.max(1) as f32;
-        let ow = out_w.max(1) as f32;
-        let oh = out_h.max(1) as f32;
-        let px = (output_x + 0.5).clamp(0.0, ow) - 0.5;
-        let py = (output_y + 0.5).clamp(0.0, oh) - 0.5;
-        let scale = (ow / iw).max(oh / ih);
-        let displayed_w = iw * scale;
-        let displayed_h = ih * scale;
-        let origin_x = (ow - displayed_w) * 0.5;
-        let origin_y = (oh - displayed_h) * 0.5;
-        let sx = ((px - origin_x) / scale).clamp(0.0, iw - 1.0);
-        let sy = ((py - origin_y) / scale).clamp(0.0, ih - 1.0);
-        let x0 = sx.floor() as u32;
-        let y0 = sy.floor() as u32;
-        let x1 = (x0 + 1).min(self.width.saturating_sub(1));
-        let y1 = (y0 + 1).min(self.height.saturating_sub(1));
-        let fx = sx - x0 as f32;
-        let fy = sy - y0 as f32;
-        let pixel = |x: u32, y: u32| -> [f32; 4] {
-            let index = ((y * self.width + x) * 4) as usize;
-            [
-                f32::from(self.rgba[index]),
-                f32::from(self.rgba[index + 1]),
-                f32::from(self.rgba[index + 2]),
-                f32::from(self.rgba[index + 3]),
-            ]
-        };
-        let p00 = pixel(x0, y0);
-        let p10 = pixel(x1, y0);
-        let p01 = pixel(x0, y1);
-        let p11 = pixel(x1, y1);
-        let mut out = [0u8; 4];
-        for channel in 0..4 {
-            let top = p00[channel] * (1.0 - fx) + p10[channel] * fx;
-            let bottom = p01[channel] * (1.0 - fx) + p11[channel] * fx;
-            out[channel] = (top * (1.0 - fy) + bottom * fy).round().clamp(0.0, 255.0) as u8;
-        }
-        out
-    }
-
-    /// Builds an opaque backdrop crop matching the desktop behind a
-    /// layer-shell overlay surface (Dock/popovers) for opaque XRGB8888 paths.
-    fn backdrop_crop(
-        &self,
-        out_w: u32,
-        out_h: u32,
-        left: i32,
-        top: i32,
-        width: u32,
-        height: u32,
-    ) -> image_widget::Handle {
-        let mut pixels = vec![0u8; (width * height * 4) as usize];
-        for y in 0..height {
-            let output_y = (top + y as i32).clamp(0, out_h.saturating_sub(1) as i32);
-            for x in 0..width {
-                let output_x = (left + x as i32).clamp(0, out_w.saturating_sub(1) as i32);
-                let sample = self.sample(output_x as f32, output_y as f32, out_w, out_h);
-                let index = ((y * width + x) * 4) as usize;
-                pixels[index..index + 4].copy_from_slice(&sample);
-            }
-        }
-        image_widget::Handle::from_rgba(width, height, pixels)
+        let rgba = default_background_rgba(width, height, tokens);
+        let handle = image_widget::Handle::from_rgba(width, height, rgba);
+        Self { handle }
     }
 }
 
@@ -1099,6 +1064,95 @@ fn notification_icon(app_icon: &str, tokens: &FoxyTheme) -> image_widget::Handle
     icons::icon_handle(&tokens.icons.launcher)
 }
 
+fn resolve_tray_icon_path(name: &str, theme_path: Option<&str>) -> Option<std::path::PathBuf> {
+    if let Some(path) = resolve_icon_path_from_env(Some(name))
+        && image::image_dimensions(&path).is_ok()
+    {
+        return Some(path);
+    }
+    let theme_path = theme_path?.trim();
+    if theme_path.is_empty() || name.contains("..") || name.starts_with('/') {
+        return None;
+    }
+    let base = std::path::Path::new(theme_path);
+    let file_names: Vec<String> = if std::path::Path::new(name).extension().is_some() {
+        vec![name.to_owned()]
+    } else {
+        ["png", "jpg", "jpeg", "webp"]
+            .iter()
+            .map(|extension| format!("{name}.{extension}"))
+            .collect()
+    };
+    let candidates = [
+        "",
+        "apps",
+        "22x22/apps",
+        "24x24/apps",
+        "32x32/apps",
+        "48x48/apps",
+        "hicolor/22x22/apps",
+        "hicolor/24x24/apps",
+        "hicolor/32x32/apps",
+        "hicolor/48x48/apps",
+    ];
+    for candidate in candidates {
+        let directory = if candidate.is_empty() {
+            base.to_path_buf()
+        } else {
+            base.join(candidate)
+        };
+        for file_name in &file_names {
+            let path = directory.join(file_name);
+            if path.is_file() && image::image_dimensions(&path).is_ok() {
+                return Some(path);
+            }
+        }
+    }
+    fn scan(
+        directory: &std::path::Path,
+        file_names: &[String],
+        depth: usize,
+    ) -> Option<std::path::PathBuf> {
+        if depth == 0 {
+            return None;
+        }
+        let entries = std::fs::read_dir(directory).ok()?;
+        for entry in entries.flatten().take(256) {
+            let path = entry.path();
+            if path.is_dir() {
+                if let Some(found) = scan(&path, file_names, depth - 1) {
+                    return Some(found);
+                }
+            } else if let Some(file_name) = path.file_name().and_then(|name| name.to_str())
+                && file_names
+                    .iter()
+                    .any(|candidate| file_name.eq_ignore_ascii_case(candidate))
+                && image::image_dimensions(&path).is_ok()
+            {
+                return Some(path);
+            }
+        }
+        None
+    }
+    scan(base, &file_names, 3)
+}
+
+fn tray_icon_handle(item: &TrayItem, tokens: &FoxyTheme, size_px: u16) -> image_widget::Handle {
+    if let Some(name) = item.preferred_icon_name()
+        && let Some(path) = resolve_tray_icon_path(name, item.icon_theme_path.as_deref())
+    {
+        return image_widget::Handle::from_path(path);
+    }
+    if let Some(pixmap) = item.preferred_pixmap()
+        && pixmap.width > 0
+        && pixmap.height > 0
+        && pixmap.rgba.len() == (pixmap.width as usize * pixmap.height as usize * 4)
+    {
+        return image_widget::Handle::from_rgba(pixmap.width, pixmap.height, pixmap.rgba.clone());
+    }
+    icons::icon_handle_sized(&tokens.icons.launcher, size_px)
+}
+
 fn notification_overlay_settings(
     tokens: &FoxyTheme,
     panel_bottom: bool,
@@ -1359,6 +1413,16 @@ struct SessionMenuState {
     error: Option<String>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct RedrawIds {
+    background: Option<window::Id>,
+    panel: Option<window::Id>,
+    panel_count: usize,
+    dock: Option<window::Id>,
+    quick_panel: Option<window::Id>,
+    settings: Option<window::Id>,
+}
+
 struct ShellApp {
     shell_events: ShellReceiver,
     tokens: FoxyTheme,
@@ -1391,6 +1455,7 @@ struct ShellApp {
     panel_height: u32,
     outputs: BTreeMap<u32, OutputSnapshot>,
     windows: HashMap<window::Id, WindowRole>,
+    redraw_ids: Arc<Mutex<RedrawIds>>,
     launcher_window: Option<window::Id>,
     notification_windows: Vec<(u32, window::Id)>,
     session_menu_window: Option<window::Id>,
@@ -1407,6 +1472,7 @@ struct ShellApp {
     volume_slider: f32,
     dock: DockState,
     dock_margin: Option<Margin>,
+    dock_size: Option<u32>,
     dock_tick_tx: UnboundedSender<DockTick>,
     dock_tick_slot: ChannelSlot<DockTick>,
     desktop_icons: Vec<DesktopIcon>,
@@ -1423,6 +1489,9 @@ struct ShellApp {
     audio_tx: Sender<AudioCommand>,
     audio_snapshot: AudioSnapshot,
     audio_slot: ChannelSlot<AudioSnapshot>,
+    tray_items: Vec<TrayItem>,
+    tray_handle: TrayHandle,
+    tray_slot: ChannelSlot<Vec<TrayItem>>,
     clock: DateSnapshot,
     launcher_input_id: iced::widget::Id,
     settings_paths: SettingsPaths,
@@ -1451,6 +1520,7 @@ impl ShellApp {
             Subscription::run_with(self.network_slot.clone(), network_stream),
             Subscription::run_with(self.bluetooth_slot.clone(), bluetooth_stream),
             Subscription::run_with(self.audio_slot.clone(), audio_stream),
+            Subscription::run_with(self.tray_slot.clone(), tray_stream),
         ])
     }
 
@@ -1458,7 +1528,8 @@ impl ShellApp {
         match message {
             Message::NewLayerShell { .. }
             | Message::NewBaseWindow { .. }
-            | Message::DockMargin { .. } => Task::none(),
+            | Message::DockMargin { .. }
+            | Message::DockLayout { .. } => Task::none(),
             Message::Shell(event) => self.handle_shell_event(event),
             Message::WindowClosed(window) => {
                 self.lock.windows.remove(&window);
@@ -1496,6 +1567,7 @@ impl ShellApp {
                         }
                         WindowRole::Dock { .. } => {
                             self.dock_margin = None;
+                            self.dock_size = None;
                         }
                         _ => {}
                     }
@@ -1510,6 +1582,9 @@ impl ShellApp {
                         | WmIpcEvent::Snapshot(_)
                         | WmIpcEvent::OutputUpdated { .. }
                         | WmIpcEvent::OutputRemoved { .. }
+                        | WmIpcEvent::ToplevelUpdated { .. }
+                        | WmIpcEvent::ToplevelRemoved { .. }
+                        | WmIpcEvent::FocusChanged { .. }
                 );
                 self.wm_state.apply_event(&event);
                 if affected_surfaces {
@@ -1520,6 +1595,28 @@ impl ShellApp {
             }
             Message::Clock(clock) => {
                 self.clock = clock;
+                Task::none()
+            }
+            Message::Tray(items) => {
+                self.tray_items = items;
+                Task::none()
+            }
+            Message::TrayActivated(key) => {
+                self.tray_handle.dispatch(TrayCommand::Activate(key));
+                Task::none()
+            }
+            Message::TraySecondaryActivate(key) => {
+                self.tray_handle
+                    .dispatch(TrayCommand::SecondaryActivate(key));
+                Task::none()
+            }
+            Message::TrayContextMenu(key) => {
+                self.tray_handle.dispatch(TrayCommand::ContextMenu(key));
+                Task::none()
+            }
+            Message::TrayScroll { key, delta } => {
+                self.tray_handle
+                    .dispatch(TrayCommand::Scroll { key, delta });
                 Task::none()
             }
             Message::Control(command) => match command {
@@ -2281,18 +2378,150 @@ impl ShellApp {
         Task::none()
     }
 
-    fn activate_dock_entry(&mut self, index: usize) -> Task<Message> {
-        let Some(kind) = self.dock_entries.get(index).copied() else {
-            return Task::none();
+    fn app_matches_id(app: &Application, app_id: &str) -> bool {
+        let app_id = app_id.trim();
+        if app_id.is_empty() {
+            return false;
+        }
+        let stem = app
+            .desktop_id
+            .strip_suffix(".desktop")
+            .unwrap_or(&app.desktop_id);
+        app.desktop_id.eq_ignore_ascii_case(app_id) || stem.eq_ignore_ascii_case(app_id)
+    }
+
+    fn static_dock_entry_focused(
+        &self,
+        kind: &DockEntryKind,
+        focused_app_id: Option<&str>,
+    ) -> bool {
+        let Some(focused) = focused_app_id else {
+            return false;
         };
         match kind {
-            DockEntryKind::Terminal => {
+            DockEntryKind::Terminal => focused.eq_ignore_ascii_case("foxycat-terminal"),
+            DockEntryKind::Files => focused.eq_ignore_ascii_case("foxycat-files"),
+            DockEntryKind::Settings => focused.eq_ignore_ascii_case(SETTINGS_APP_ID),
+            DockEntryKind::Application(index) => self
+                .applications
+                .get(*index)
+                .is_some_and(|app| Self::app_matches_id(app, focused)),
+        }
+    }
+
+    fn dock_display_entries(&self) -> Vec<DockDisplayEntry> {
+        let focused_toplevel = self.wm_state.focused_toplevel;
+        let focused_app_id = focused_toplevel
+            .and_then(|id| self.wm_state.toplevels.get(&id))
+            .map(|toplevel| toplevel.app_id.trim().to_ascii_lowercase())
+            .filter(|app_id| !app_id.is_empty());
+        let mut entries = Vec::new();
+        for kind in &self.dock_entries {
+            let display_kind = match kind {
+                DockEntryKind::Terminal => DockDisplayKind::Terminal,
+                DockEntryKind::Files => DockDisplayKind::Files,
+                DockEntryKind::Settings => DockDisplayKind::Settings,
+                DockEntryKind::Application(index) => DockDisplayKind::Application(*index),
+            };
+            entries.push(DockDisplayEntry {
+                kind: display_kind,
+                focused: self.static_dock_entry_focused(kind, focused_app_id.as_deref()),
+            });
+        }
+        struct RunningGroup {
+            key: String,
+            app_index: Option<usize>,
+            label: String,
+            toplevels: Vec<(u64, bool)>,
+        }
+        let mut groups: Vec<RunningGroup> = Vec::new();
+        for toplevel in self.wm_state.toplevels.values() {
+            let raw_app_id = toplevel.app_id.trim();
+            if raw_app_id.is_empty() {
+                continue;
+            }
+            let normalized = raw_app_id.to_ascii_lowercase();
+            if matches!(
+                normalized.as_str(),
+                "foxycat-terminal" | "foxycat-files" | "foxycat-settings"
+            ) {
+                continue;
+            }
+            if self.dock_entries.iter().any(|kind| {
+                matches!(
+                    kind,
+                    DockEntryKind::Application(index)
+                        if self
+                            .applications
+                            .get(*index)
+                            .is_some_and(|app| Self::app_matches_id(app, raw_app_id))
+                )
+            }) {
+                continue;
+            }
+            let app_index = self
+                .applications
+                .iter()
+                .position(|app| Self::app_matches_id(app, raw_app_id));
+            let label = app_index
+                .and_then(|index| self.applications.get(index))
+                .map(|app| app.name.clone())
+                .unwrap_or_else(|| raw_app_id.to_owned());
+            if let Some(group) = groups.iter_mut().find(|group| group.key == normalized) {
+                group
+                    .toplevels
+                    .push((toplevel.id, focused_toplevel == Some(toplevel.id)));
+            } else {
+                groups.push(RunningGroup {
+                    key: normalized,
+                    app_index,
+                    label,
+                    toplevels: vec![(toplevel.id, focused_toplevel == Some(toplevel.id))],
+                });
+            }
+        }
+        groups.sort_by(|a, b| {
+            a.label
+                .to_ascii_lowercase()
+                .cmp(&b.label.to_ascii_lowercase())
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        for group in groups {
+            let focused = group.toplevels.iter().any(|(_, focused)| *focused);
+            let toplevel = group
+                .toplevels
+                .iter()
+                .find(|(_, focused)| *focused)
+                .map(|(id, _)| *id)
+                .or_else(|| group.toplevels.iter().map(|(id, _)| *id).min());
+            let Some(toplevel) = toplevel else {
+                continue;
+            };
+            entries.push(DockDisplayEntry {
+                kind: DockDisplayKind::Running {
+                    key: group.key,
+                    toplevel,
+                    app_index: group.app_index,
+                },
+                focused,
+            });
+        }
+        entries
+    }
+
+    fn activate_dock_entry(&mut self, index: usize) -> Task<Message> {
+        let entries = self.dock_display_entries();
+        let Some(entry) = entries.get(index) else {
+            return Task::none();
+        };
+        match entry.kind.clone() {
+            DockDisplayKind::Terminal => {
                 self.focus_toplevel_or_launch(&["foxycat-terminal"], "foxycat-terminal", &[])
             }
-            DockEntryKind::Files => {
+            DockDisplayKind::Files => {
                 self.focus_toplevel_or_launch(&["foxycat-files"], "foxycat-files", &[])
             }
-            DockEntryKind::Settings => {
+            DockDisplayKind::Settings => {
                 if let Some(toplevel) = self
                     .wm_state
                     .toplevels
@@ -2311,7 +2540,7 @@ impl ShellApp {
                     self.open_settings()
                 }
             }
-            DockEntryKind::Application(app_index) => {
+            DockDisplayKind::Application(app_index) => {
                 let Some(app) = self.applications.get(app_index).cloned() else {
                     return Task::none();
                 };
@@ -2338,11 +2567,21 @@ impl ShellApp {
                 }
                 Task::none()
             }
+            DockDisplayKind::Running { toplevel, .. } => {
+                if self
+                    .wm_commands
+                    .unbounded_send(WmIpcCommand::FocusToplevel(toplevel))
+                    .is_err()
+                {
+                    warn!("compositor IPC command channel is closed");
+                }
+                Task::none()
+            }
         }
     }
 
     fn dock_width(&self, output_width: u32) -> u32 {
-        let count = self.dock_entries.len().max(1) as f32;
+        let count = self.dock_display_entries().len().max(1) as f32;
         let spacing = self.tokens.spacing.medium * (count - 1.0);
         let needed = DOCK_PADDING * 2.0 + DOCK_ITEM_WIDTH * count + spacing;
         let maximum = output_width.saturating_sub(24).max(120) as f32;
@@ -3216,6 +3455,14 @@ impl ShellApp {
                 .then_some(*window)
             });
             if let Some(window) = existing_dock {
+                let desired_width = self.dock_width(output_width);
+                if self.dock_size != Some(desired_width) {
+                    self.dock_size = Some(desired_width);
+                    tasks.push(Task::done(Message::DockLayout {
+                        window,
+                        width: desired_width,
+                    }));
+                }
                 let desired = self.dock_margin_for();
                 if self.dock_margin != Some(desired) {
                     self.dock_margin = Some(desired);
@@ -3226,8 +3473,10 @@ impl ShellApp {
                 }
             } else {
                 let id = window::Id::unique();
+                let desired_width = self.dock_width(output_width);
                 let settings = self.dock_layer_settings(primary, output_width);
                 self.dock_margin = settings.margin;
+                self.dock_size = Some(desired_width);
                 self.windows
                     .insert(id, WindowRole::Dock { output_id: primary });
                 tasks.push(Task::done(Message::NewLayerShell { settings, id }));
@@ -3276,7 +3525,38 @@ impl ShellApp {
         (self.settings_window == Some(window)).then(|| self.strings.settings_title.to_owned())
     }
 
+    fn sync_redraw_ids(&self) {
+        let primary = self.primary_output_id();
+        let mut panel_ids = self.windows.iter().filter_map(|(window, role)| {
+            matches!(role, WindowRole::Panel { output_id } if Some(*output_id) == primary)
+                .then_some(*window)
+        });
+        let panel = panel_ids.next();
+        let panel_count = panel_ids.count() + usize::from(panel.is_some());
+        let background = self.windows.iter().find_map(|(window, role)| {
+            matches!(role, WindowRole::Background { output_id } if Some(*output_id) == primary)
+                .then_some(*window)
+        });
+        let dock = self
+            .windows
+            .iter()
+            .find_map(|(window, role)| matches!(role, WindowRole::Dock { .. }).then_some(*window));
+        let mut ids = self
+            .redraw_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *ids = RedrawIds {
+            background,
+            panel,
+            panel_count,
+            dock,
+            quick_panel: self.quick_panel_window,
+            settings: self.settings_window,
+        };
+    }
+
     fn view(&self, window: window::Id) -> Element<'_, Message> {
+        self.sync_redraw_ids();
         if self.settings_window == Some(window) {
             return self.settings_view();
         }
@@ -4003,6 +4283,65 @@ impl ShellApp {
         .padding([spacing.small, spacing.small + spacing.xs])
         .style(move |_, status| panel_button_style(&volume_tokens, volume_active, status));
 
+        let mut tray_buttons: Vec<Element<'_, Message>> = Vec::new();
+        for item in &self.tray_items {
+            let icon = tray_icon_handle(item, tokens, 18);
+            let button_tokens = tokens.clone();
+            let attention = item.needs_attention();
+            let item_menu = item.item_is_menu;
+            let left_key = item.key.clone();
+            let right_key = item.key.clone();
+            let middle_key = item.key.clone();
+            let scroll_key = item.key.clone();
+            let icon_button = button(
+                container(image_widget(icon).width(18).height(18))
+                    .width(Length::Fixed(18.0))
+                    .height(Length::Fixed(18.0)),
+            )
+            .on_press(Message::TrayActivated(left_key))
+            .padding([spacing.small, spacing.small + spacing.xs])
+            .style(move |_, status| panel_button_style(&button_tokens, attention, status));
+            let right_message = if item_menu {
+                Message::TrayActivated(right_key)
+            } else {
+                Message::TrayContextMenu(right_key)
+            };
+            tray_buttons.push(
+                mouse_area(icon_button)
+                    .on_right_press(right_message)
+                    .on_middle_press(Message::TraySecondaryActivate(middle_key))
+                    .on_scroll(move |delta| {
+                        let delta = match delta {
+                            iced::mouse::ScrollDelta::Lines { y, .. } => {
+                                if y > 0.0 {
+                                    1
+                                } else if y < 0.0 {
+                                    -1
+                                } else {
+                                    0
+                                }
+                            }
+                            iced::mouse::ScrollDelta::Pixels { y, .. } => {
+                                if y > 0.0 {
+                                    1
+                                } else if y < 0.0 {
+                                    -1
+                                } else {
+                                    0
+                                }
+                            }
+                        };
+                        Message::TrayScroll {
+                            key: scroll_key.clone(),
+                            delta,
+                        }
+                    })
+                    .into(),
+            );
+        }
+        let tray_row = row(tray_buttons)
+            .spacing(spacing.xs)
+            .align_y(Alignment::Center);
         let clock_tokens = tokens.clone();
         let clock_column = column![
             text(&self.clock.time).size(size_body),
@@ -4037,13 +4376,19 @@ impl ShellApp {
                 )))),
                 ..Default::default()
             });
+        let status_items: Vec<Element<'_, Message>> = vec![
+            wifi_button.into(),
+            bluetooth_button.into(),
+            volume_button.into(),
+            tray_row.into(),
+        ];
         let content_row = row![
             launcher_button,
             workspace_row,
             title_text,
-            wifi_button,
-            bluetooth_button,
-            volume_button,
+            row(status_items)
+                .spacing(spacing.xs)
+                .align_y(Alignment::Center),
             clock_column,
             session_button,
         ]
@@ -4067,29 +4412,45 @@ impl ShellApp {
     fn dock_view(&self) -> Element<'_, Message> {
         let tokens = &self.tokens;
         let spacing = &tokens.spacing;
-        let mut entries: Vec<Element<'_, Message>> = Vec::new();
-        for (index, entry) in self.dock_entries.iter().enumerate() {
-            let icon: Element<'_, Message> = match entry {
-                DockEntryKind::Terminal => {
+        let entries = self.dock_display_entries();
+        let mut children: Vec<Element<'_, Message>> = Vec::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let icon: Element<'_, Message> = match &entry.kind {
+                DockDisplayKind::Terminal => {
                     icons::icon_sized_from(tokens, DOCK_ICON_SIZE as u16, |icons| &icons.terminal)
                         .width(DOCK_ICON_SIZE)
                         .height(DOCK_ICON_SIZE)
                         .into()
                 }
-                DockEntryKind::Files => {
+                DockDisplayKind::Files => {
                     icons::icon_sized_from(tokens, DOCK_ICON_SIZE as u16, |icons| &icons.files)
                         .width(DOCK_ICON_SIZE)
                         .height(DOCK_ICON_SIZE)
                         .into()
                 }
-                DockEntryKind::Settings => {
+                DockDisplayKind::Settings => {
                     icons::icon_sized_from(tokens, DOCK_ICON_SIZE as u16, |icons| &icons.settings)
                         .width(DOCK_ICON_SIZE)
                         .height(DOCK_ICON_SIZE)
                         .into()
                 }
-                DockEntryKind::Application(app_index) => {
+                DockDisplayKind::Application(app_index) => {
                     if let Some(app) = self.applications.get(*app_index) {
+                        image_widget(application_icon_sized(app, tokens, DOCK_ICON_SIZE as u16))
+                            .width(DOCK_ICON_SIZE)
+                            .height(DOCK_ICON_SIZE)
+                            .into()
+                    } else {
+                        icons::icon_sized_from(tokens, DOCK_ICON_SIZE as u16, |icons| {
+                            &icons.launcher
+                        })
+                        .width(DOCK_ICON_SIZE)
+                        .height(DOCK_ICON_SIZE)
+                        .into()
+                    }
+                }
+                DockDisplayKind::Running { app_index, .. } => {
+                    if let Some(app) = app_index.and_then(|index| self.applications.get(index)) {
                         image_widget(application_icon_sized(app, tokens, DOCK_ICON_SIZE as u16))
                             .width(DOCK_ICON_SIZE)
                             .height(DOCK_ICON_SIZE)
@@ -4105,7 +4466,8 @@ impl ShellApp {
                 }
             };
             let button_tokens = tokens.clone();
-            entries.push(
+            let focused = entry.focused;
+            children.push(
                 button(
                     container(icon)
                         .width(Length::Fixed(DOCK_ICON_SIZE))
@@ -4113,26 +4475,13 @@ impl ShellApp {
                 )
                 .on_press(Message::DockEntryActivated(index))
                 .padding([spacing.small + spacing.xs, spacing.small + spacing.xs])
-                .style(move |_, status| panel_button_style(&button_tokens, false, status))
+                .style(move |_, status| panel_button_style(&button_tokens, focused, status))
                 .into(),
             );
         }
-        let entries_row = row(entries)
+        let entries_row = row(children)
             .spacing(spacing.medium)
             .align_y(Alignment::Center);
-        let (output_width, output_height) = self
-            .primary_output_id()
-            .and_then(|id| self.outputs.get(&id))
-            .map(|output| (output.width(), output.height()))
-            .unwrap_or((1280, 720));
-        let width = self.dock_width(output_width);
-        let height = DOCK_HEIGHT as u32;
-        let margin = self.dock_margin.unwrap_or_else(|| self.dock_margin_for());
-        let left = margin.left;
-        let top = output_height as i32 - margin.bottom - height as i32;
-        let backdrop =
-            self.background
-                .backdrop_crop(output_width, output_height, left, top, width, height);
         let panel_tokens = tokens.clone();
         let panel = container(entries_row)
             .padding([spacing.medium, DOCK_PADDING])
@@ -4141,40 +4490,10 @@ impl ShellApp {
             .center_x(Length::Fill)
             .center_y(Length::Fill)
             .style(move |_| rounded_panel_style(&panel_tokens));
-        let content = stack([
-            image_widget(backdrop)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .content_fit(ContentFit::Fill)
-                .into(),
-            panel.into(),
-        ])
-        .width(Length::Fill)
-        .height(Length::Fill);
-        mouse_area(content)
+        mouse_area(panel)
             .on_enter(Message::DockPointerEntered)
             .on_exit(Message::DockPointerLeft)
             .into()
-    }
-
-    /// Samples the background behind a corner popover surface so its rounded
-    /// panel style can be drawn over an opaque backdrop crop.
-    fn overlay_backdrop(&self, width: u32, height: u32, stack_offset: i32) -> image_widget::Handle {
-        let (output_width, output_height) = self
-            .primary_output_id()
-            .and_then(|id| self.outputs.get(&id))
-            .map(|output| (output.width(), output.height()))
-            .unwrap_or((1280, 720));
-        let right = self.tokens.spacing.small.ceil() as i32;
-        let gap = self.tokens.spacing.medium.ceil() as i32 + stack_offset;
-        let left = output_width as i32 - width as i32 - right;
-        let top = if self.config.panel.is_bottom() {
-            output_height as i32 - self.panel_height as i32 - height as i32 - gap
-        } else {
-            self.panel_height as i32 + gap
-        };
-        self.background
-            .backdrop_crop(output_width, output_height, left, top, width, height)
     }
 
     fn quick_panel_header(
@@ -4230,11 +4549,8 @@ impl ShellApp {
             QuickPanelKind::Bluetooth => self.bluetooth_panel_view(),
             QuickPanelKind::Volume => self.volume_panel_view(),
         };
-        let width = QUICK_PANEL_WIDTH;
-        let height = kind.height();
-        let backdrop = self.overlay_backdrop(width, height, 0);
         let root_tokens = tokens.clone();
-        let panel = container(
+        container(
             column![header, body]
                 .spacing(tokens.spacing.medium)
                 .width(Length::Fill)
@@ -4243,17 +4559,7 @@ impl ShellApp {
         .padding(tokens.spacing.xl + tokens.spacing.small)
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(move |_| rounded_panel_style(&root_tokens));
-        stack([
-            image_widget(backdrop)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .content_fit(ContentFit::Fill)
-                .into(),
-            panel.into(),
-        ])
-        .width(Length::Fill)
-        .height(Length::Fill)
+        .style(move |_| rounded_panel_style(&root_tokens))
         .into()
     }
 
@@ -4868,24 +5174,11 @@ impl ShellApp {
             .center_y(Length::Fill);
 
         let scrim_tokens = tokens.clone();
-        // tiny-skia/softbuffer uses opaque XRGB buffers, so a bare alpha scrim
-        // renders black. Lay the current wallpaper underneath and dim it with
-        // the scrim color to approximate a translucent Plasma backdrop.
-        let scrim_backdrop = stack([
-            image_widget(self.background.handle.clone())
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .content_fit(ContentFit::Cover)
-                .into(),
-            container(Space::new().width(Length::Fill).height(Length::Fill))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .style(move |_| style::scrim(&scrim_tokens))
-                .into(),
-        ])
-        .width(Length::Fill)
-        .height(Length::Fill);
-        let scrim = mouse_area(scrim_backdrop).on_press(Message::CloseLauncher);
+        let scrim_surface = container(Space::new().width(Length::Fill).height(Length::Fill))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_| style::scrim(&scrim_tokens));
+        let scrim = mouse_area(scrim_surface).on_press(Message::CloseLauncher);
 
         stack([scrim.into(), card_layer.into()])
             .width(Length::Fill)
@@ -5043,9 +5336,8 @@ impl ShellApp {
             ));
         }
 
-        let backdrop = self.overlay_backdrop(SESSION_MENU_WIDTH, SESSION_MENU_HEIGHT, 0);
         let root_tokens = tokens.clone();
-        let panel = container(
+        container(
             column(children)
                 .spacing(spacing.xs)
                 .width(Length::Fill)
@@ -5054,18 +5346,64 @@ impl ShellApp {
         .padding(spacing.medium)
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(move |_| rounded_panel_style(&root_tokens));
-        stack([
-            image_widget(backdrop)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .content_fit(ContentFit::Fill)
-                .into(),
-            panel.into(),
-        ])
-        .width(Length::Fill)
-        .height(Length::Fill)
+        .style(move |_| rounded_panel_style(&root_tokens))
         .into()
+    }
+}
+
+fn redraw_scope_for(message: &Message, ids: &RedrawIds) -> RedrawScope {
+    let window_or_all = |window: Option<window::Id>| match window {
+        Some(window) => RedrawScope::Window(window),
+        None => RedrawScope::All,
+    };
+    match message {
+        Message::DockTick(_)
+        | Message::DockPointerEntered
+        | Message::DockPointerLeft
+        | Message::DockEntryActivated(_) => match ids.dock {
+            Some(window) => RedrawScope::Window(window),
+            None => RedrawScope::None,
+        },
+        Message::DockMargin { window, .. } | Message::DockLayout { window, .. } => {
+            RedrawScope::Window(*window)
+        }
+        Message::DesktopIcons(_) | Message::DesktopIconClicked(_) => window_or_all(ids.background),
+        Message::Clock(_) => {
+            if ids.panel_count == 1 {
+                window_or_all(ids.panel)
+            } else {
+                RedrawScope::All
+            }
+        }
+        Message::Network(_) | Message::Audio(_) | Message::Bluetooth(_) => {
+            if ids.quick_panel.is_some() {
+                RedrawScope::All
+            } else {
+                window_or_all(ids.panel)
+            }
+        }
+        Message::Tray(_) => {
+            if ids.panel_count == 1 {
+                window_or_all(ids.panel)
+            } else {
+                RedrawScope::All
+            }
+        }
+        Message::TrayActivated(_)
+        | Message::TraySecondaryActivate(_)
+        | Message::TrayContextMenu(_)
+        | Message::TrayScroll { .. } => RedrawScope::None,
+        Message::SettingsBackgroundChanged(_)
+        | Message::SettingsPanelPosition(_)
+        | Message::SettingsKeyboardLayoutChanged(_)
+        | Message::SettingsKeyboardVariantChanged(_)
+        | Message::SettingsKeyboardOptionsChanged(_)
+        | Message::SettingsKeybindingChanged { .. }
+        | Message::SettingsCancel
+        | Message::SettingsSectionSelected(_) => window_or_all(ids.settings),
+        Message::SettingsSave => RedrawScope::All,
+        Message::KeyPressed { window, .. } => RedrawScope::Window(*window),
+        _ => RedrawScope::All,
     }
 }
 
@@ -5097,6 +5435,7 @@ pub fn run_shell(locale: Locale) -> Result<(), String> {
     let (network_tx, network_rx) = spawn_network_service();
     let (bluetooth_tx, bluetooth_rx, bluetooth_broker) = spawn_bluetooth_service();
     let (audio_tx, audio_rx) = spawn_audio_service();
+    let (tray_handle, tray_rx) = spawn_tray_service();
     let desktop_icon_rx = spawn_desktop_icon_service(locale);
     let (dock_tick_tx, dock_tick_rx) = iced::futures::channel::mpsc::unbounded();
 
@@ -5120,7 +5459,10 @@ pub fn run_shell(locale: Locale) -> Result<(), String> {
     let network_slot = ChannelSlot::new(network_rx);
     let bluetooth_slot = ChannelSlot::new(bluetooth_rx);
     let audio_slot = ChannelSlot::new(audio_rx);
+    let tray_slot = ChannelSlot::new(tray_rx);
 
+    let redraw_ids = Arc::new(Mutex::new(RedrawIds::default()));
+    let redraw_ids_for_boot = redraw_ids.clone();
     let boot = move || {
         let mut launcher = LauncherState::new();
         launcher.results = (0..applications.len()).collect();
@@ -5134,6 +5476,7 @@ pub fn run_shell(locale: Locale) -> Result<(), String> {
             applications: applications.clone(),
             dock_entries,
             launcher,
+            redraw_ids: redraw_ids_for_boot.clone(),
             wm_state: ShellState::default(),
             wm_commands: wm_command_tx.clone(),
             wm_slot: wm_slot.clone(),
@@ -5173,6 +5516,7 @@ pub fn run_shell(locale: Locale) -> Result<(), String> {
             volume_slider: 0.0,
             dock: DockState::default(),
             dock_margin: None,
+            dock_size: None,
             dock_tick_tx: dock_tick_tx.clone(),
             dock_tick_slot: dock_tick_slot.clone(),
             desktop_icons: Vec::new(),
@@ -5189,6 +5533,9 @@ pub fn run_shell(locale: Locale) -> Result<(), String> {
             audio_tx: audio_tx.clone(),
             audio_snapshot: AudioSnapshot::default(),
             audio_slot: audio_slot.clone(),
+            tray_items: Vec::new(),
+            tray_handle: tray_handle.clone(),
+            tray_slot: tray_slot.clone(),
             clock: initial_clock.clone(),
             launcher_input_id: iced::widget::Id::unique(),
             settings_paths: SettingsPaths::from_env(|key| std::env::var_os(key)),
@@ -5201,6 +5548,13 @@ pub fn run_shell(locale: Locale) -> Result<(), String> {
     };
 
     daemon(boot, "foxycat-shell", ShellApp::update, ShellApp::view)
+        .redraw_scope(move |message| {
+            let ids = redraw_ids
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            redraw_scope_for(message, &ids)
+        })
         .theme(|state: &ShellApp, _| state.iced_theme.clone())
         .style(|state: &ShellApp, _: &Theme| iced::theme::Style {
             background_color: Color::TRANSPARENT,
@@ -5284,6 +5638,7 @@ mod tests {
             iced::futures::channel::mpsc::unbounded::<BluetoothEvent>();
         let (_audio_update_tx, audio_rx) =
             iced::futures::channel::mpsc::unbounded::<AudioSnapshot>();
+        let (_tray_update_tx, tray_rx) = iced::futures::channel::mpsc::unbounded::<Vec<TrayItem>>();
         let (network_tx, network_rx_cmd) = mpsc::channel::<NetworkCommand>();
         std::mem::forget(network_rx_cmd);
         let (bluetooth_tx, bluetooth_rx_cmd) = mpsc::channel::<BluetoothCommand>();
@@ -5329,6 +5684,7 @@ mod tests {
                 error: None,
             },
             applications,
+            redraw_ids: Arc::new(Mutex::new(RedrawIds::default())),
             wm_state: ShellState::default(),
             wm_commands,
             wm_slot: ChannelSlot::new(wm_rx),
@@ -5368,6 +5724,7 @@ mod tests {
             volume_slider: 0.0,
             dock: DockState::default(),
             dock_margin: None,
+            dock_size: None,
             dock_tick_tx,
             dock_tick_slot: ChannelSlot::new(dock_tick_rx),
             desktop_icons: Vec::new(),
@@ -5384,6 +5741,9 @@ mod tests {
             audio_tx,
             audio_snapshot: AudioSnapshot::default(),
             audio_slot: ChannelSlot::new(audio_rx),
+            tray_items: Vec::new(),
+            tray_handle: TrayHandle::inert(),
+            tray_slot: ChannelSlot::new(tray_rx),
             clock: DateSnapshot::default(),
             launcher_input_id: iced::widget::Id::unique(),
             settings_paths: SettingsPaths::for_test_root(std::path::Path::new(
@@ -6920,5 +7280,149 @@ mod tests {
         app.lock.phase = LockPhase::Locked;
         let _ = app.update(Message::Control(ControlCommand::VolumeMute));
         assert_eq!(audio_rx.try_recv(), Ok(AudioCommand::ToggleMute));
+    }
+
+    /// REQ: FR-SHELL-029, FR-SHELL-031 — running toplevels are grouped,
+    /// deduplicated against built-ins/pins, focus the focused or lowest
+    /// toplevel, follow WM removal, and dock resizing uses LayoutChange.
+    #[test]
+    fn dock_running_apps_group_focus_and_layout_action() {
+        let mut app = test_app();
+        app.outputs.insert(1, output_snapshot(1, "DP-1", (0, 0)));
+        let _ = app.reconcile_windows();
+        let mut snapshot = primary_snapshot_with_toplevels(vec![
+            ToplevelInfo {
+                id: 20,
+                app_id: "foxycat-terminal".to_owned(),
+                title: "Terminal".to_owned(),
+                workspace_id: None,
+            },
+            ToplevelInfo {
+                id: 21,
+                app_id: "app-a".to_owned(),
+                title: "Alpha".to_owned(),
+                workspace_id: None,
+            },
+            ToplevelInfo {
+                id: 22,
+                app_id: "discord-phoenix".to_owned(),
+                title: "Discord".to_owned(),
+                workspace_id: None,
+            },
+            ToplevelInfo {
+                id: 23,
+                app_id: "Discord-Phoenix".to_owned(),
+                title: "Discord 2".to_owned(),
+                workspace_id: None,
+            },
+        ]);
+        snapshot.focused_toplevel = Some(23);
+        app.wm_state = snapshot;
+        let entries = app.dock_display_entries();
+        assert_eq!(entries.len(), 5);
+        assert!(matches!(entries[0].kind, DockDisplayKind::Terminal));
+        assert!(matches!(
+            entries[3].kind,
+            DockDisplayKind::Running {
+                app_index: Some(0),
+                ..
+            }
+        ));
+        let (discord_toplevel, discord_focused) = match &entries[4].kind {
+            DockDisplayKind::Running {
+                toplevel,
+                app_index: None,
+                ..
+            } => (*toplevel, entries[4].focused),
+            other => panic!("unexpected running entry: {other:?}"),
+        };
+        assert_eq!(discord_toplevel, 23);
+        assert!(discord_focused);
+
+        let (wm_commands, mut wm_rx) = iced::futures::channel::mpsc::unbounded();
+        app.wm_commands = wm_commands;
+        let _ = app.update(Message::DockEntryActivated(4));
+        assert_eq!(wm_rx.try_recv(), Ok(WmIpcCommand::FocusToplevel(23)));
+        let _ = app.update(Message::DockEntryActivated(0));
+        assert_eq!(wm_rx.try_recv(), Ok(WmIpcCommand::FocusToplevel(20)));
+
+        app.wm_state.focused_toplevel = Some(21);
+        let entries = app.dock_display_entries();
+        assert!(!entries[4].focused);
+        let _ = app.update(Message::DockEntryActivated(4));
+        assert_eq!(wm_rx.try_recv(), Ok(WmIpcCommand::FocusToplevel(22)));
+
+        app.wm_state.toplevels.remove(&22);
+        app.wm_state.toplevels.remove(&23);
+        app.wm_state.focused_toplevel = Some(20);
+        assert_eq!(app.dock_display_entries().len(), 4);
+
+        let action: ExWlShellCustomActionWithId = Message::DockLayout {
+            window: window::Id::unique(),
+            width: 420,
+        }
+        .try_into()
+        .unwrap();
+        assert!(matches!(
+            action.1,
+            ExWlShellCustomAction::LayoutChange { size, .. }
+                if size == LayerSize::px(420, DOCK_HEIGHT as u32)
+        ));
+    }
+
+    /// REQ: FR-SHELL-030 — tray items render in the panel, tray snapshots
+    /// redraw only the panel, and click commands do not cause global repaints.
+    #[test]
+    fn tray_items_render_and_scope_panel_redraw() {
+        use crate::tray::TrayPixmap;
+
+        let mut app = test_app();
+        app.outputs.insert(1, output_snapshot(1, "DP-1", (0, 0)));
+        let _ = app.reconcile_windows();
+        let panel_window = app
+            .windows
+            .iter()
+            .find_map(|(window, role)| {
+                matches!(role, WindowRole::Panel { output_id: 1 }).then_some(*window)
+            })
+            .expect("panel window");
+        app.sync_redraw_ids();
+        let ids = app
+            .redraw_ids
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            redraw_scope_for(&Message::Tray(Vec::new()), &ids),
+            RedrawScope::Window(panel_window)
+        );
+        assert_eq!(
+            redraw_scope_for(&Message::TrayActivated("svc".to_owned()), &ids),
+            RedrawScope::None
+        );
+
+        let item = TrayItem {
+            key: "svc".to_owned(),
+            id: "discord".to_owned(),
+            title: "Discord".to_owned(),
+            status: "NeedsAttention".to_owned(),
+            icon_name: Some("missing-icon".to_owned()),
+            icon_theme_path: None,
+            icon_pixmap: Some(TrayPixmap {
+                width: 1,
+                height: 1,
+                rgba: vec![255, 128, 0, 128],
+            }),
+            attention_icon_name: None,
+            attention_icon_pixmap: None,
+            item_is_menu: false,
+            menu: None,
+        };
+        assert!(item.needs_attention());
+        let _ = tray_icon_handle(&item, &app.tokens, 18);
+        app.tray_items = vec![item];
+        let _ = app.view(panel_window);
+        let _ = app.update(Message::Tray(Vec::new()));
+        assert!(app.tray_items.is_empty());
     }
 }

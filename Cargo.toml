@@ -13,10 +13,10 @@ tiny-skia = ["foxycat-ui/tiny-skia"]
 gpu = ["foxycat-ui/wgpu"]
 
 [dependencies]
-foxycat-config = { git = "https://github.com/FoxyCat-dev/foxycat-common", rev = "d974bce09773e2ce413b5c205c86ea37a09e3b0e", package = "foxycat-config" }
-foxycat-ipc = { git = "https://github.com/FoxyCat-dev/foxycat-common", rev = "d974bce09773e2ce413b5c205c86ea37a09e3b0e", package = "foxycat-ipc" }
-foxycat-theme = { git = "https://github.com/FoxyCat-dev/foxycat-common", rev = "d974bce09773e2ce413b5c205c86ea37a09e3b0e", package = "foxycat-theme" }
-foxycat-ui = { git = "https://github.com/FoxyCat-dev/foxycat-common", rev = "d974bce09773e2ce413b5c205c86ea37a09e3b0e", package = "foxycat-ui", default-features = false }
+foxycat-config = { git = "https://github.com/FoxyCat-dev/foxycat-common", rev = "d149d3059797cb8c7ceb09c54143b0f6dc78cc68", package = "foxycat-config" }
+foxycat-ipc = { git = "https://github.com/FoxyCat-dev/foxycat-common", rev = "d149d3059797cb8c7ceb09c54143b0f6dc78cc68", package = "foxycat-ipc" }
+foxycat-theme = { git = "https://github.com/FoxyCat-dev/foxycat-common", rev = "d149d3059797cb8c7ceb09c54143b0f6dc78cc68", package = "foxycat-theme" }
+foxycat-ui = { git = "https://github.com/FoxyCat-dev/foxycat-common", rev = "d149d3059797cb8c7ceb09c54143b0f6dc78cc68", package = "foxycat-ui", default-features = false }
 futures = "0.3"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 libc = "0.2"
@@ -26,7 +26,11 @@ toml = "1"
 toml_edit = "0.25"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-zbus = { version = "5.19", default-features = false, features = ["async-io"] }
+zbus = { version = "5.19", default-features = false, features = ["async-io", "blocking-api"] }
+
+[patch.crates-io]
+# Local ARGB8888 Wayland shm override for genuine alpha on rounded layer-shell surfaces.
+softbuffer = { path = "vendor/softbuffer" }
 
 [dev-dependencies]
 png = "0.18"
