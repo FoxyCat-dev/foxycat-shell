@@ -4003,17 +4003,15 @@ impl ShellApp {
         .padding([spacing.small, spacing.small + spacing.xs])
         .style(move |_, status| panel_button_style(&volume_tokens, volume_active, status));
 
-        let date_tokens = tokens.clone();
-        let clock_row = row![
+        let clock_tokens = tokens.clone();
+        let clock_column = column![
+            text(&self.clock.time).size(size_body),
             text(&self.clock.date)
                 .size(size_small)
-                .style(move |_| style::muted_text_style(&date_tokens)),
-            text(&self.clock.time)
-                .size(size_body)
-                .font(style::medium_font(tokens)),
+                .style(move |_| style::muted_text_style(&clock_tokens)),
         ]
-        .spacing(spacing.small)
-        .align_y(Alignment::Center);
+        .align_x(Alignment::End)
+        .spacing(0.0);
 
         let session_tokens = tokens.clone();
         let session_active = self.session_menu.open;
@@ -4046,7 +4044,7 @@ impl ShellApp {
             wifi_button,
             bluetooth_button,
             volume_button,
-            clock_row,
+            clock_column,
             session_button,
         ]
         .spacing(spacing.medium)
